@@ -1,0 +1,232 @@
+<!DOCTYPE html>
+<html lang="de">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="apple-touch-icon" href="icon-180.png">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-title" content="Fitplat">
+<meta name="theme-color" content="#0f1419">
+<title>fitplat Speicher-Probe</title>
+<style>
+  :root { color-scheme: dark; }
+  body { font: 17px/1.4 -apple-system, system-ui, sans-serif; margin: 0; padding: 16px;
+         background: #0f1419; color: #e6e9ee; }
+  h1 { font-size: 22px; margin: 0 0 4px; }
+  h2 { font-size: 17px; margin: 22px 0 6px; color: #8ab4f8; }
+  p, li { color: #b7bec9; }
+  .box { background: #1a212b; border-radius: 10px; padding: 12px; margin: 8px 0; }
+  .ok { color: #7bd88f; } .bad { color: #ff7b7b; } .warn { color: #ffcf5c; }
+  button { font: inherit; padding: 12px 16px; border: 0; border-radius: 10px;
+           background: #2f6fb3; color: #fff; margin: 4px 6px 4px 0; }
+  button.sec { background: #2a3340; }
+  input[type=text], textarea { width: 100%; box-sizing: border-box; font: inherit; padding: 12px;
+           border-radius: 10px; border: 1px solid #3a4452; background: #0f1419; color: #e6e9ee; }
+  textarea { min-height: 120px; font-size: 14px; }
+  table { width: 100%; border-collapse: collapse; }
+  td { padding: 4px 6px; border-bottom: 1px solid #2a3340; vertical-align: top; }
+  td:first-child { color: #8d97a5; width: 42%; }
+  code { font-size: 14px; word-break: break-all; }
+</style>
+</head>
+<body>
+<h1>Speicher-Probe</h1>
+<p>Diese Seite prüft, ob dein Handy sich Eingaben als Web-App merkt. Es werden keine Daten gesendet.</p>
+
+<h2>1. Was die Seite sieht</h2>
+<div class="box"><table id="env"></table></div>
+
+<h2>2. Eintrag speichern</h2>
+<div class="box">
+  <input id="note" type="text" placeholder="Zum Beispiel: Bankdrücken 80 kg 8x" autocomplete="off">
+  <p style="margin:8px 0 0">
+    <button id="save">Speichern</button>
+    <button id="count" class="sec">Zähler +1</button>
+  </p>
+  <p id="saved" style="margin:6px 0 0"></p>
+</div>
+
+<h2>3. Was beim Öffnen vorhanden war</h2>
+<div class="box"><div id="found"></div></div>
+
+<h2>4. Öffnungen</h2>
+<div class="box"><div id="visits"></div></div>
+
+<h2>5. Sicherung außerhalb des Browsers</h2>
+<div class="box">
+  <p style="margin-top:0">Den Stand kannst du als Text teilen oder kopieren. So geht nichts
+  verloren, auch wenn der Browser den Speicher leert.</p>
+  <button id="share">Teilen</button>
+  <button id="copy" class="sec">Kopieren</button>
+  <button id="dl" class="sec">Als Datei laden</button>
+  <textarea id="dump" readonly></textarea>
+  <p id="shared" style="margin:6px 0 0"></p>
+</div>
+
+<h2>6. Zurücksetzen</h2>
+<div class="box">
+  <button id="wipe" class="sec">Alles in dieser Probe löschen</button>
+</div>
+
+<script>
+"use strict";
+const KEY = "fitplat-probe-v1";
+const DB = "fitplat-probe-db";
+const $ = (id) => document.getElementById(id);
+const now = () => new Date().toISOString();
+const show = (t) => new Date(t).toLocaleString("de-DE");
+
+function age(t) {
+  const s = Math.max(0, Math.round((Date.now() - new Date(t).getTime()) / 1000));
+  if (s < 90) return s + " Sek.";
+  if (s < 5400) return Math.round(s / 60) + " Min.";
+  if (s < 172800) return (s / 3600).toFixed(1) + " Std.";
+  return (s / 86400).toFixed(1) + " Tage";
+}
+
+// ---- storage: localStorage ----
+function lsRead() {
+  try { const raw = localStorage.getItem(KEY); return raw ? JSON.parse(raw) : null; }
+  catch (e) { return { error: String(e) }; }
+}
+function lsWrite(data) {
+  try { localStorage.setItem(KEY, JSON.stringify(data)); return true; }
+  catch (e) { return false; }
+}
+
+// ---- storage: IndexedDB ----
+function idb() {
+  return new Promise((resolve, reject) => {
+    if (!window.indexedDB) { reject(new Error("kein IndexedDB")); return; }
+    const req = indexedDB.open(DB, 1);
+    req.onupgradeneeded = () => req.result.createObjectStore("kv");
+    req.onsuccess = () => resolve(req.result);
+    req.onerror = () => reject(req.error || new Error("IndexedDB-Fehler"));
+    req.onblocked = () => reject(new Error("IndexedDB blockiert"));
+  });
+}
+async function idbRead() {
+  try {
+    const db = await idb();
+    return await new Promise((resolve, reject) => {
+      const r = db.transaction("kv").objectStore("kv").get(KEY);
+      r.onsuccess = () => resolve(r.result || null);
+      r.onerror = () => reject(r.error);
+    });
+  } catch (e) { return { error: String(e.message || e) }; }
+}
+async function idbWrite(data) {
+  try {
+    const db = await idb();
+    return await new Promise((resolve) => {
+      const tx = db.transaction("kv", "readwrite");
+      tx.objectStore("kv").put(data, KEY);
+      tx.oncomplete = () => resolve(true);
+      tx.onerror = () => resolve(false);
+      tx.onabort = () => resolve(false);
+    });
+  } catch (e) { return false; }
+}
+
+// ---- state ----
+let state = { note: "", counter: 0, saved: null, visits: [] };
+
+function build() {
+  return {
+    note: $("note").value, counter: state.counter,
+    saved: now(), visits: state.visits,
+  };
+}
+
+async function persist(why) {
+  state = build();
+  const a = lsWrite(state);
+  const b = await idbWrite(state);
+  $("saved").innerHTML =
+    "Gespeichert um " + show(state.saved) + " (" + why + "): " +
+    "localStorage " + (a ? '<span class="ok">ok</span>' : '<span class="bad">fehlgeschlagen</span>') +
+    ", IndexedDB " + (b ? '<span class="ok">ok</span>' : '<span class="bad">fehlgeschlagen</span>');
+  $("dump").value = JSON.stringify(state, null, 2);
+}
+
+function describe(label, d) {
+  if (d === null) return label + ': <span class="warn">leer (nichts gefunden)</span>';
+  if (d.error) return label + ': <span class="bad">Fehler: ' + d.error + "</span>";
+  return label + ': <span class="ok">gefunden</span> – Text „' +
+    String(d.note || "").replace(/</g, "&lt;") + "“, Zähler " + d.counter +
+    ", gespeichert " + show(d.saved) + " (vor " + age(d.saved) + ")";
+}
+
+function envTable() {
+  const rows = [];
+  const add = (k, v) => rows.push("<tr><td>" + k + "</td><td><code>" + v + "</code></td></tr>");
+  add("Adresse", location.protocol + "//" + (location.host || "") + location.pathname.slice(-40));
+  add("Aus Dateien geöffnet?", location.protocol === "file:" ? "ja (file:)" : "nein (" + location.protocol + ")");
+  add("Als App (Home-Bildschirm)", (navigator.standalone || matchMedia("(display-mode: standalone)").matches) ? "ja" : "nein");
+  let ls = "nein";
+  try { localStorage.setItem("t", "1"); localStorage.removeItem("t"); ls = "ja"; } catch (e) { ls = "gesperrt: " + e.name; }
+  add("localStorage nutzbar", ls);
+  add("IndexedDB vorhanden", window.indexedDB ? "ja" : "nein");
+  add("Teilen (navigator.share)", navigator.share ? "ja" : "nein");
+  add("Zwischenablage", navigator.clipboard ? "ja" : "nein");
+  add("Browser", navigator.userAgent.slice(0, 120));
+  $("env").innerHTML = rows.join("");
+}
+
+async function init() {
+  envTable();
+  const ls = lsRead();
+  const db = await idbRead();
+  $("found").innerHTML = describe("localStorage", ls) + "<br>" + describe("IndexedDB", db);
+  const base = (ls && !ls.error && ls) || (db && !db.error && db) || null;
+  if (base) {
+    state = { note: base.note || "", counter: base.counter || 0,
+              saved: base.saved, visits: Array.isArray(base.visits) ? base.visits : [] };
+    $("note").value = state.note;
+  }
+  state.visits.push(now());
+  if (state.visits.length > 30) state.visits = state.visits.slice(-30);
+  $("visits").innerHTML = "<b>" + state.visits.length + "</b> Öffnungen:<br>" +
+    state.visits.slice(-8).map((t) => show(t)).join("<br>");
+  await persist("beim Öffnen");
+}
+
+$("save").addEventListener("click", () => persist("Speichern"));
+$("count").addEventListener("click", async () => { state.counter += 1; await persist("Zähler " + state.counter); });
+$("note").addEventListener("change", () => persist("Eingabe"));
+
+$("share").addEventListener("click", async () => {
+  try {
+    if (navigator.share) { await navigator.share({ title: "fitplat Probe", text: $("dump").value }); $("shared").textContent = "Geteilt."; }
+    else { $("shared").textContent = "Teilen geht hier nicht. Nimm „Kopieren“."; }
+  } catch (e) { $("shared").textContent = "Abgebrochen oder nicht möglich: " + (e.name || e); }
+});
+$("copy").addEventListener("click", async () => {
+  const t = $("dump"); t.focus(); t.select();
+  try {
+    if (navigator.clipboard) await navigator.clipboard.writeText(t.value); else document.execCommand("copy");
+    $("shared").textContent = "Kopiert.";
+  } catch (e) { $("shared").textContent = "Bitte den markierten Text von Hand kopieren."; }
+});
+$("dl").addEventListener("click", () => {
+  const a = document.createElement("a");
+  a.href = URL.createObjectURL(new Blob([$("dump").value], { type: "application/json" }));
+  a.download = "fitplat-probe.json"; document.body.appendChild(a); a.click(); a.remove();
+  $("shared").textContent = "Datei wurde angeboten (Ergebnis siehe Downloads).";
+});
+$("wipe").addEventListener("click", async () => {
+  try { localStorage.removeItem(KEY); } catch (e) {}
+  try { const db = await idb(); db.transaction("kv", "readwrite").objectStore("kv").delete(KEY); } catch (e) {}
+  state = { note: "", counter: 0, saved: null, visits: [] };
+  $("note").value = ""; $("saved").textContent = "Gelöscht. Seite neu laden zeigt „leer“.";
+});
+
+if ("serviceWorker" in navigator) {
+  navigator.serviceWorker.register("sw.js").catch(() => {});
+}
+init();
+</script>
+</body>
+</html>
