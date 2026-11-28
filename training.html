@@ -1,0 +1,267 @@
+<!DOCTYPE html>
+<html lang="de">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<link rel="manifest" href="training.webmanifest">
+<link rel="apple-touch-icon" href="icon-180.png">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-title" content="Training">
+<meta name="theme-color" content="#101215">
+<meta name="color-scheme" content="light dark">
+<title>Fitplat Training</title>
+<style>
+:root{--bg:#f4f5f7;--card:#fff;--text:#14171c;--muted:#5b6470;--line:#d9dde3;--acc:#1f6feb;--ink:#fff;--ok:#1a8f4c;--bad:#c62828}
+@media(prefers-color-scheme:dark){:root{--bg:#101215;--card:#1b1f24;--text:#eef1f5;--muted:#9aa4b0;--line:#2c333b;--acc:#4c8dff;--ink:#fff;--ok:#3ecf7a;--bad:#ff6b6b}}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--text);font:18px/1.35 -apple-system,system-ui,"Segoe UI",Roboto,sans-serif;padding:0 0 90px}
+header{position:sticky;top:0;z-index:5;background:var(--card);border-bottom:1px solid var(--line);padding:12px 16px;padding-top:max(12px,env(safe-area-inset-top));display:flex;gap:12px;align-items:center;justify-content:space-between}
+header h1{font-size:19px;margin:0}
+#rest{font-weight:700;color:var(--acc);font-variant-numeric:tabular-nums}
+main{padding:12px 14px;max-width:640px;margin:0 auto}
+.card{background:var(--card);border:1px solid var(--line);border-radius:14px;padding:14px;margin:0 0 12px}
+h2{font-size:20px;margin:0 0 4px}
+.muted{color:var(--muted);font-size:16px}
+button{font:inherit;border:0;border-radius:12px;padding:14px 16px;min-height:52px;background:var(--line);color:var(--text);width:100%}
+button.primary{background:var(--acc);color:var(--ink);font-weight:700}
+button.ok{background:var(--ok);color:#fff;font-weight:700}
+button.bad{background:transparent;color:var(--bad);border:1px solid var(--bad)}
+button.small{width:auto;min-height:44px;padding:8px 14px}
+input,textarea{font:inherit;width:100%;border:1px solid var(--line);border-radius:12px;padding:14px;background:var(--bg);color:var(--text)}
+.row{display:flex;gap:10px;align-items:center}
+.row>*{flex:1}
+.set{border-top:1px solid var(--line);padding:10px 0}
+.set:first-of-type{border-top:0}
+.line{display:flex;justify-content:space-between;gap:8px;align-items:center;min-height:44px}
+.done{color:var(--ok);font-weight:700}
+.step{display:grid;grid-template-columns:64px 1fr 64px;gap:8px;align-items:center;margin:8px 0}
+.step button{font-size:28px;padding:0}
+.step output{text-align:center;font-size:30px;font-weight:700;font-variant-numeric:tabular-nums}
+.step small{display:block;font-size:14px;font-weight:400;color:var(--muted)}
+.msg{color:var(--bad);margin:8px 0;min-height:1.3em}
+.okmsg{color:var(--ok)}
+.gap{height:10px}
+.pick{display:block;text-align:left;margin:6px 0}
+</style>
+</head>
+<body>
+<header><h1 id="title">Fitplat Training</h1><span id="rest"></span></header>
+<main id="app"></main>
+<script>
+"use strict";
+const KEY = "fitplat-training-v1", DBN = "fitplat-training-db";
+const app = document.getElementById("app"), titleEl = document.getElementById("title"), restEl = document.getElementById("rest");
+const nf = new Intl.NumberFormat("de-DE", { maximumFractionDigits: 2 });
+const num = (v) => (v === null || v === undefined ? "–" : nf.format(v));
+let S = { rev: 0, plans: [], exercises: [], last: {}, imported_at: null, active: null, outbox: [] };
+let openSet = null, draft = {}, message = "", good = "", restEnd = 0, restTimer = null, wake = null, picking = false, query = "";
+
+/* ---------- Speicher: IndexedDB + localStorage ---------- */
+function idb() {
+  return new Promise((res, rej) => {
+    if (!window.indexedDB) { rej(new Error("kein IndexedDB")); return; }
+    const r = indexedDB.open(DBN, 1);
+    r.onupgradeneeded = () => r.result.createObjectStore("kv");
+    r.onsuccess = () => res(r.result);
+    r.onerror = () => rej(r.error);
+  });
+}
+async function idbGet() {
+  try { const db = await idb(); return await new Promise((res, rej) => { const q = db.transaction("kv").objectStore("kv").get(KEY); q.onsuccess = () => res(q.result || null); q.onerror = () => rej(q.error); }); }
+  catch (e) { return null; }
+}
+async function idbPut(d) {
+  try { const db = await idb(); return await new Promise((res) => { const t = db.transaction("kv", "readwrite"); t.objectStore("kv").put(d, KEY); t.oncomplete = () => res(true); t.onerror = () => res(false); t.onabort = () => res(false); }); }
+  catch (e) { return false; }
+}
+function lsGet() { try { const r = localStorage.getItem(KEY); return r ? JSON.parse(r) : null; } catch (e) { return null; } }
+function lsPut(d) { try { localStorage.setItem(KEY, JSON.stringify(d)); return true; } catch (e) { return false; } }
+async function save() {
+  S.rev += 1;
+  const a = lsPut(S), b = await idbPut(S);
+  if (!a && !b) { message = "Speichern nicht möglich. Bitte das Training als Datei sichern."; }
+}
+async function loadStore() {
+  const a = lsGet(), b = await idbGet();
+  const best = [a, b].filter((x) => x && typeof x === "object").sort((x, y) => (y.rev || 0) - (x.rev || 0))[0];
+  if (best) S = Object.assign(S, best);
+}
+
+/* ---------- Hilfen ---------- */
+function h(tag, attrs, ...kids) {
+  const e = document.createElement(tag);
+  for (const k in (attrs || {})) { const v = attrs[k]; if (k === "class") e.className = v; else if (k.startsWith("on")) e.addEventListener(k.slice(2), v); else if (v !== false && v !== null && v !== undefined) e.setAttribute(k, v === true ? "" : v); }
+  for (const kid of kids.flat()) { if (kid === null || kid === undefined || kid === false) continue; e.append(kid.nodeType ? kid : document.createTextNode(String(kid))); }
+  return e;
+}
+const uid = () => (crypto.randomUUID ? crypto.randomUUID() : String(Date.now()) + Math.random().toString(16).slice(2));
+const exName = (id) => { const e = S.exercises.find((x) => x.id === id); return e ? e.name : "Übung " + id; };
+function lastOf(id) { return S.last[String(id)] || []; }
+function lastWeight(id) { const l = lastOf(id); for (let i = l.length - 1; i >= 0; i--) if (l[i].weight !== null && l[i].weight !== undefined) return l[i].weight; return null; }
+function msg() { return h("div", { class: "msg" + (good ? " okmsg" : ""), role: "alert" }, good || message); }
+function note(m, ok) { message = ok ? "" : m; good = ok ? m : ""; }
+
+/* ---------- Training-Daten ---------- */
+function newWorkout(title, items) {
+  const sets = []; let pos = 0;
+  for (const it of items) {
+    pos += 1;
+    const w = it.weight_kg !== null && it.weight_kg !== undefined ? it.weight_kg : lastWeight(it.exercise_id);
+    for (let n = 1; n <= it.sets; n++) sets.push({ id: uid(), position: pos, exercise_id: it.exercise_id, number: n, reps_min: it.reps_min ?? null, reps_max: it.reps_max ?? null, target_weight: w, rest: it.rest_seconds ?? 90, done: false, reps: null, weight: null });
+  }
+  return { id: uid(), title, started_at: new Date().toISOString(), sets };
+}
+function blocks(w) {
+  const map = new Map();
+  for (const s of w.sets) { if (!map.has(s.position)) map.set(s.position, { position: s.position, exercise_id: s.exercise_id, rest: s.rest, sets: [] }); map.get(s.position).sets.push(s); }
+  return [...map.values()].sort((a, b) => a.position - b.position);
+}
+function firstOpen() { if (!S.active) return null; for (const b of blocks(S.active)) for (const s of b.sets) if (!s.done) return s.id; return null; }
+function startDraft(b, s) {
+  if (draft[s.id]) return;
+  const before = b.sets.filter((o) => o.done && o.number < s.number && o.weight !== null).map((o) => o.weight);
+  const w = s.weight !== null ? s.weight : (before.length ? before[before.length - 1] : (s.target_weight !== null && s.target_weight !== undefined ? s.target_weight : lastWeight(b.exercise_id)));
+  draft[s.id] = { reps: s.reps ?? s.reps_max ?? s.reps_min ?? 8, weight: w ?? null };
+}
+function startRest(sec) {
+  restEnd = Date.now() + sec * 1000; clearInterval(restTimer);
+  const tick = () => { const left = Math.round((restEnd - Date.now()) / 1000);
+    if (left <= 0) { restEl.textContent = "Pause vorbei"; clearInterval(restTimer); if (navigator.vibrate) navigator.vibrate([200, 100, 200]); return; }
+    restEl.textContent = "Pause " + Math.floor(left / 60) + ":" + String(left % 60).padStart(2, "0"); };
+  tick(); restTimer = setInterval(tick, 500);
+}
+async function keepAwake() { try { if (navigator.wakeLock && !wake) { wake = await navigator.wakeLock.request("screen"); wake.addEventListener("release", () => { wake = null; }); } } catch (e) {} }
+document.addEventListener("visibilitychange", () => { if (document.visibilityState === "visible" && S.active) keepAwake(); });
+
+/* ---------- Import / Export ---------- */
+function importPlan(text) {
+  let d;
+  try { d = JSON.parse(text); } catch (e) { return note("Das ist keine gültige Plan-Datei.", false); }
+  if (!d || d.format !== "fitplat-plan-v1" || !Array.isArray(d.plans) || !Array.isArray(d.exercises)) return note("Das ist keine Plan-Datei von fitplat.", false);
+  S.plans = d.plans; S.exercises = d.exercises; S.last = d.last && typeof d.last === "object" ? d.last : {}; S.imported_at = new Date().toISOString();
+  note("Plan geladen: " + d.plans.length + " Pläne, " + d.exercises.length + " Übungen.", true);
+}
+function resultOf(w, noteText) {
+  const ex = blocks(w).map((b) => ({ exercise_id: b.exercise_id, name: exName(b.exercise_id), sets: b.sets.filter((s) => s.done).map((s) => ({ reps: s.reps, weight: s.weight })) })).filter((e) => e.sets.length);
+  return { format: "fitplat-training-v1", id: w.id, title: w.title, started_at: w.started_at, ended_at: new Date().toISOString(), note: noteText || "", exercises: ex };
+}
+function fileName(r) { const d = new Date(r.started_at); const p = (n) => String(n).padStart(2, "0"); return "fitplat-training-" + d.getFullYear() + "-" + p(d.getMonth() + 1) + "-" + p(d.getDate()) + "_" + p(d.getHours()) + p(d.getMinutes()) + ".json"; }
+async function sendResults(list) {
+  const payload = list.length === 1 ? list[0] : { format: "fitplat-training-bundle-v1", trainings: list };
+  const text = JSON.stringify(payload, null, 2);
+  const name = list.length === 1 ? fileName(list[0]) : "fitplat-trainings-" + Date.now() + ".json";
+  try {
+    const file = new File([text], name, { type: "application/json" });
+    if (navigator.canShare && navigator.canShare({ files: [file] })) { await navigator.share({ files: [file], title: "Fitplat Training" }); return note("Geteilt.", true); }
+  } catch (e) { if (e && e.name === "AbortError") return note("Abgebrochen.", false); }
+  try { if (navigator.share) { await navigator.share({ title: "Fitplat Training", text }); return note("Geteilt.", true); } } catch (e) { if (e && e.name === "AbortError") return note("Abgebrochen.", false); }
+  try { const a = document.createElement("a"); a.href = URL.createObjectURL(new Blob([text], { type: "application/json" })); a.download = name; document.body.appendChild(a); a.click(); a.remove(); return note("Datei angeboten (siehe Downloads).", true); } catch (e) {}
+  try { await navigator.clipboard.writeText(text); return note("Text kopiert.", true); } catch (e) { return note("Senden nicht möglich.", false); }
+}
+
+/* ---------- Anzeige ---------- */
+async function commit() { await save(); render(); }
+function render() {
+  app.replaceChildren();
+  if (picking) return renderPicker();
+  if (S.active) { titleEl.textContent = S.active.title || "Training"; keepAwake(); return renderWorkout(); }
+  restEl.textContent = ""; titleEl.textContent = "Fitplat Training";
+  renderHome();
+}
+function renderHome() {
+  const imp = h("input", { type: "file", style: "display:none" });
+  imp.addEventListener("change", async () => { const f = imp.files && imp.files[0]; if (!f) return; importPlan(await f.text()); await commit(); });
+  const paste = h("textarea", { rows: "3", placeholder: "Oder den Text der Plan-Datei hier einfügen", "aria-label": "Plan-Text" });
+  const plans = S.plans.filter((p) => p.days && p.days.length);
+  if (!plans.length) app.append(h("div", { class: "card" }, h("h2", null, "Noch kein Plan"), h("p", { class: "muted" }, "Lade zuerst eine Plan-Datei aus fitplat (Handy-Training → Plan fürs Handy).")));
+  for (const p of plans) {
+    const card = h("div", { class: "card" }, h("h2", null, p.name));
+    for (const d of p.days) card.append(h("button", { class: "primary", style: "margin-top:8px", onclick: () => { S.active = newWorkout(p.name + " – " + d.name, d.items || []); openSet = null; draft = {}; note("", true); openSet = firstOpen(); commit(); } }, d.name));
+    app.append(card);
+  }
+  if (S.exercises.length) app.append(h("div", { class: "card" }, h("h2", null, "Freies Training"), h("p", { class: "muted" }, "Ohne Plan: du suchst die Übungen selbst aus."), h("button", { class: "primary", onclick: () => { picking = true; query = ""; S.active = null; render(); } }, "Freies Training starten")));
+  const out = S.outbox;
+  if (out.length) {
+    app.append(h("div", { class: "card" }, h("h2", null, out.length + " Training" + (out.length > 1 ? "s" : "") + " noch nicht in fitplat"),
+      out.map((r) => h("div", { class: "muted" }, new Date(r.started_at).toLocaleString("de-DE") + " – " + r.title)),
+      h("div", { class: "gap" }), h("button", { class: "primary", onclick: async () => { await sendResults(out); render(); } }, "Ergebnisse senden / sichern"),
+      h("div", { class: "gap" }), h("button", { class: "small", onclick: async () => { if (confirm("Hast du die Ergebnisse in fitplat eingelesen? Dann werden sie hier gelöscht.")) { S.outbox = []; note("Erledigt.", true); await commit(); } } }, "In fitplat eingelesen – hier löschen")));
+  }
+  app.append(h("div", { class: "card" }, h("h2", null, "Plan laden"),
+    h("p", { class: "muted" }, S.imported_at ? "Zuletzt geladen: " + new Date(S.imported_at).toLocaleString("de-DE") : "Noch nichts geladen."),
+    h("button", { onclick: () => imp.click() }, "Plan-Datei wählen"), imp, h("div", { class: "gap" }), paste,
+    h("div", { class: "gap" }), h("button", { class: "small", onclick: async () => { if (paste.value.trim()) { importPlan(paste.value); await commit(); } } }, "Text übernehmen")));
+  app.append(msg());
+}
+function renderPicker() {
+  titleEl.textContent = "Übung wählen";
+  const q = h("input", { type: "search", placeholder: "Suchen (z. B. Bank, Rücken)", value: query, "aria-label": "Suche" });
+  const list = h("div", null);
+  const fill = () => { list.replaceChildren(); const t = q.value.trim().toLowerCase();
+    S.exercises.filter((e) => !t || (e.name + " " + (e.muscle || "")).toLowerCase().includes(t)).slice(0, 40).forEach((e) =>
+      list.append(h("button", { class: "pick", onclick: async () => { addExercise(e.id); picking = false; await commit(); } }, e.name, h("div", { class: "muted" }, e.muscle || "")))); };
+  q.addEventListener("input", () => { query = q.value; fill(); });
+  app.append(h("div", { class: "card" }, q, h("div", { class: "gap" }), list, h("div", { class: "gap" }), h("button", { onclick: () => { picking = false; render(); } }, "Zurück")));
+  fill();
+}
+function addExercise(id) {
+  if (!S.active) S.active = { id: uid(), title: "Freies Training", started_at: new Date().toISOString(), sets: [] };
+  const pos = S.active.sets.reduce((m, s) => Math.max(m, s.position), 0) + 1, w = lastWeight(id);
+  for (let n = 1; n <= 3; n++) S.active.sets.push({ id: uid(), position: pos, exercise_id: id, number: n, reps_min: null, reps_max: null, target_weight: w, rest: 90, done: false, reps: null, weight: null });
+  openSet = firstOpen();
+}
+function target(s) { if (s.reps_min === null || s.reps_min === undefined) return ""; const r = s.reps_max && s.reps_max !== s.reps_min ? s.reps_min + "–" + s.reps_max : String(s.reps_min); return "Ziel " + r + (s.target_weight !== null && s.target_weight !== undefined ? " × " + num(s.target_weight) + " kg" : ""); }
+function renderWorkout() {
+  const w = S.active;
+  for (const b of blocks(w)) {
+    const card = h("div", { class: "card" }, h("h2", null, exName(b.exercise_id)));
+    const l = lastOf(b.exercise_id);
+    if (l.length) card.append(h("div", { class: "muted" }, "Letztes Mal: " + l.map((s) => num(s.reps) + "×" + num(s.weight)).join(" · ")));
+    card.append(h("div", { class: "gap" }));
+    for (const s of b.sets) card.append(renderSet(b, s));
+    card.append(h("button", { class: "small", onclick: async () => { const last = b.sets[b.sets.length - 1]; w.sets.push(Object.assign({}, last, { id: uid(), number: last.number + 1, done: false, reps: null, weight: null })); await commit(); } }, "+ Satz"));
+    app.append(card);
+  }
+  app.append(h("div", { class: "card" }, h("button", { onclick: () => { picking = true; query = ""; render(); } }, "+ Übung hinzufügen")));
+  app.append(msg());
+  const noteEl = h("textarea", { rows: "2", placeholder: "Notiz zum Training (optional)", "aria-label": "Notiz" });
+  app.append(h("div", { class: "card" }, noteEl, h("div", { class: "gap" }),
+    h("button", { class: "ok", onclick: async () => {
+      const n = w.sets.filter((s) => s.done).length;
+      if (!n) { note("Trage zuerst mindestens einen Satz ein.", false); return render(); }
+      if (!confirm("Training beenden? Nicht erledigte Sätze werden verworfen.")) return;
+      S.outbox.push(resultOf(w, noteEl.value)); S.active = null; openSet = null; draft = {}; restEl.textContent = "";
+      note("Training gespeichert. Jetzt „Ergebnisse senden / sichern“ tippen.", true); await commit(); } }, "Training beenden"),
+    h("div", { class: "gap" }),
+    h("button", { class: "bad small", onclick: async () => { if (confirm("Das ganze Training verwerfen?")) { S.active = null; openSet = null; draft = {}; restEl.textContent = ""; note("", true); await commit(); } } }, "Training verwerfen")));
+}
+function renderSet(b, s) {
+  const box = h("div", { class: "set" }), isOpen = openSet === s.id;
+  box.append(h("div", { class: "line", onclick: () => { openSet = isOpen ? null : s.id; if (!isOpen) startDraft(b, s); render(); } },
+    h("strong", null, "Satz " + s.number),
+    s.done ? h("span", { class: "done" }, "✓ " + num(s.reps) + " × " + num(s.weight) + " kg") : h("span", { class: "muted" }, target(s))));
+  if (!isOpen) return box;
+  startDraft(b, s); const d = draft[s.id];
+  const stepper = (label, val, fmt, minus, plus) => h("div", { class: "step" },
+    h("button", { onclick: () => { minus(); render(); }, "aria-label": label + " weniger" }, "−"),
+    h("output", null, fmt(val), h("small", null, label)),
+    h("button", { onclick: () => { plus(); render(); }, "aria-label": label + " mehr" }, "+"));
+  box.append(
+    stepper("Wiederholungen", d.reps, (v) => String(v), () => { d.reps = Math.max(0, d.reps - 1); }, () => { d.reps = Math.min(1000, d.reps + 1); }),
+    stepper("Gewicht (kg)", d.weight, num, () => { d.weight = (d.weight === null || d.weight <= 2.5) ? (d.weight === null || d.weight <= 0 ? null : 0) : d.weight - 2.5; }, () => { d.weight = Math.min(1000, (d.weight || 0) + 2.5); }),
+    h("button", { class: "primary", onclick: async () => { s.done = true; s.reps = d.reps; s.weight = d.weight; delete draft[s.id]; openSet = firstOpen(); startRest(b.rest || 90); await commit(); } }, s.done ? "Änderung speichern" : "Satz fertig"),
+    h("div", { class: "gap" }),
+    h("button", { class: "bad small", onclick: async () => { if (confirm("Diesen Satz löschen?")) { S.active.sets = S.active.sets.filter((x) => x.id !== s.id); openSet = firstOpen(); await commit(); } } }, "Satz löschen"));
+  return box;
+}
+
+(async () => {
+  await loadStore();
+  if (S.active) openSet = firstOpen();
+  render();
+  if ("serviceWorker" in navigator) navigator.serviceWorker.register("sw.js").catch(() => {});
+})();
+</script>
+</body>
+</html>
