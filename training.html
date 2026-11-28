@@ -72,7 +72,7 @@ const SUGAR_QUICK = [0, 0.5, 1, 2, 3];
 const WITH_ADD = ["coffee", "tea"];
 /* Schnellwahl für Kaffee: Gesamtmenge und Milchanteil sind Richtwerte, änderbar. */
 const COFFEE_PRESETS = [["Espresso", 40, 0], ["Cappuccino", 180, 100], ["Latte macchiato", 300, 200], ["Milchkaffee", 250, 125]];
-const APP_STAND = "Stand 29.11.2026: Essen notieren und bessere Suche";
+const APP_STAND = "Stand 29.11.2026: Notiz auch ohne Werte im Formular";
 const FATS = [["3.5", "3,5 %"], ["1.5", "1,5 %"]];
 const kindName = (k) => { const f = KINDS.find((x) => x[0] === k); return f ? f[1] : k; };
 let S = { rev: 0, plans: [], exercises: [], last: {}, imported_at: null, active: null, outbox: [], drinks: [], foods: [], meals: [], cfg: { drinks: true, meals: true, kinds: {}, fat: "3.5" } };
@@ -418,13 +418,17 @@ function renderEat() {
     if (!eatFree) add.append(h("button", { class: "small", onclick: () => { eatFree = true; render(); } }, "Ohne Liste eintragen"));
     else {
       const name = h("input", { type: "text", placeholder: "Name (z. B. Pizza)", "aria-label": "Name" });
-      const nums = [["kcal", "Kalorien (kcal)"], ["protein", "Eiweiß (g)"], ["carbs", "Kohlenhydrate (g)"], ["fat", "Fett (g)"]].map((x) => [x[0], h("input", { type: "text", inputmode: "decimal", placeholder: x[1], "aria-label": x[1] })]);
+      const nums = [["kcal", "Kalorien (kcal), leer = nur notieren"], ["protein", "Eiweiß (g)"], ["carbs", "Kohlenhydrate (g)"], ["fat", "Fett (g)"]].map((x) => [x[0], h("input", { type: "text", inputmode: "decimal", placeholder: x[1], "aria-label": x[1] })]);
       add.append(name); for (const n of nums) add.append(h("div", { class: "gap" }), n[1]);
       add.append(h("div", { class: "gap" }), h("button", { class: "primary", onclick: async () => {
         const label = name.value.trim().replace(/\s+/g, " ");
         if (!label) { note("Bitte einen Namen eingeben.", false); return render(); }
+        if (nums.every((n) => !n[1].value.trim())) {
+          const open = { id: uid(), at: new Date().toISOString(), meal: eatMeal, name: label.slice(0, 120), open: true, kcal: 0, protein: 0, carbs: 0, fat: 0, sent: false };
+          S.meals.push(open); pruneMeals(); eatFree = false; note(label.slice(0, 120) + " notiert, Werte fehlen noch.", true); await commit(); return;
+        }
         const val = {}; for (const n of nums) { const raw = n[1].value.trim(); val[n[0]] = raw ? pn(raw) : (n[0] === "kcal" ? null : 0); }
-        if (val.kcal === null || val.kcal < 0 || val.kcal > 20000 || val.protein === null || val.carbs === null || val.fat === null || val.protein < 0 || val.carbs < 0 || val.fat < 0 || val.protein > 2000 || val.carbs > 2000 || val.fat > 2000) { note("Bitte gültige Zahlen eingeben (Kalorien sind nötig).", false); return render(); }
+        if (val.kcal === null || val.kcal < 0 || val.kcal > 20000 || val.protein === null || val.carbs === null || val.fat === null || val.protein < 0 || val.carbs < 0 || val.fat < 0 || val.protein > 2000 || val.carbs > 2000 || val.fat > 2000) { note("Bitte gültige Zahlen eingeben (ohne Kalorien nicht möglich; alles leer = nur notieren).", false); return render(); }
         const item = { id: uid(), at: new Date().toISOString(), meal: eatMeal, name: label.slice(0, 120), kcal: r1(val.kcal), protein: r1(val.protein), carbs: r1(val.carbs), fat: r1(val.fat), sent: false };
         S.meals.push(item); pruneMeals(); eatFree = false; note(mealText(item) + " eingetragen.", true); await commit(); } }, "Eintragen"));
       add.append(h("div", { class: "gap" }), h("button", { class: "small", onclick: () => { eatFree = false; note("", true); render(); } }, "Abbrechen"));
