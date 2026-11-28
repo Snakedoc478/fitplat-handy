@@ -1,4 +1,4 @@
-const C="fitplat-handy-shell-v3";
+const C="fitplat-handy-shell-v4";
 const FILES=["./","./index.html","./training.html","./manifest.webmanifest","./training.webmanifest","./icon-180.png"];
 self.addEventListener("install",e=>{e.waitUntil(caches.open(C).then(c=>c.addAll(FILES)).then(()=>self.skipWaiting()));});
 self.addEventListener("activate",e=>{e.waitUntil(caches.keys().then(k=>Promise.all(k.filter(n=>n!==C).map(n=>caches.delete(n)))).then(()=>self.clients.claim()));});
