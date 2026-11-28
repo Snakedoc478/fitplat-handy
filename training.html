@@ -65,18 +65,20 @@ const app = document.getElementById("app"), titleEl = document.getElementById("t
 const nf = new Intl.NumberFormat("de-DE", { maximumFractionDigits: 2 });
 const num = (v) => (v === null || v === undefined ? "–" : nf.format(v));
 const KINDS = [["water", "Wasser"], ["sweet", "Mit Zucker"], ["light", "Ohne Zucker"], ["tea", "Tee"], ["coffee", "Kaffee"]];
-const ML_QUICK = [150, 200, 250, 330, 500, 750];
+const ML_QUICK = [200, 250, 330, 500, 750, 1000];
+const litre = (ml) => nf.format(ml / 1000) + " l";
 const MILK_QUICK = [0, 30, 50, 100, 150, 200];
 const SUGAR_QUICK = [0, 0.5, 1, 2, 3];
 const WITH_ADD = ["coffee", "tea"];
 /* Schnellwahl für Kaffee: Gesamtmenge und Milchanteil sind Richtwerte, änderbar. */
 const COFFEE_PRESETS = [["Espresso", 40, 0], ["Cappuccino", 180, 100], ["Latte macchiato", 300, 200], ["Milchkaffee", 250, 125]];
-const APP_STAND = "Stand 28.11.2026: Getränke mit Milch und Zucker";
+const APP_STAND = "Stand 28.11.2026: Liter-Knöpfe und Essen eintragen";
 const FATS = [["3.5", "3,5 %"], ["1.5", "1,5 %"]];
 const kindName = (k) => { const f = KINDS.find((x) => x[0] === k); return f ? f[1] : k; };
-let S = { rev: 0, plans: [], exercises: [], last: {}, imported_at: null, active: null, outbox: [], drinks: [], cfg: { drinks: true, kinds: {}, fat: "3.5" } };
+let S = { rev: 0, plans: [], exercises: [], last: {}, imported_at: null, active: null, outbox: [], drinks: [], foods: [], meals: [], cfg: { drinks: true, meals: true, kinds: {}, fat: "3.5" } };
 let openSet = null, draft = {}, message = "", good = "", restEnd = 0, restTimer = null, wake = null, picking = false, query = "";
 let tab = "train", drinkKind = null, drinkMl = 250, drinkMilk = 0, drinkSugar = 0;
+let eatMeal = null, eatFood = null, eatGrams = 100, eatFree = false;
 
 /* ---------- Speicher: IndexedDB + localStorage ---------- */
 function idb() {
@@ -112,9 +114,12 @@ async function loadStore() {
 function fixCfg() {
   if (!S.cfg || typeof S.cfg !== "object") S.cfg = {};
   if (typeof S.cfg.drinks !== "boolean") S.cfg.drinks = true;
+  if (typeof S.cfg.meals !== "boolean") S.cfg.meals = true;
   if (!S.cfg.kinds || typeof S.cfg.kinds !== "object") S.cfg.kinds = {};
   for (const k of KINDS) if (typeof S.cfg.kinds[k[0]] !== "boolean") S.cfg.kinds[k[0]] = true;
   if (!Array.isArray(S.drinks)) S.drinks = [];
+  if (!Array.isArray(S.foods)) S.foods = [];
+  if (!Array.isArray(S.meals)) S.meals = [];
   if (S.cfg.fat !== "3.5" && S.cfg.fat !== "1.5") S.cfg.fat = "3.5";
 }
 
@@ -170,7 +175,12 @@ function importPlan(text) {
   try { d = JSON.parse(text); } catch (e) { return note("Das ist keine gültige Plan-Datei.", false); }
   if (!d || d.format !== "fitplat-plan-v1" || !Array.isArray(d.plans) || !Array.isArray(d.exercises)) return note("Das ist keine Plan-Datei von fitplat.", false);
   S.plans = d.plans; S.exercises = d.exercises; S.last = d.last && typeof d.last === "object" ? d.last : {}; S.imported_at = new Date().toISOString();
-  note("Plan geladen: " + d.plans.length + " Pläne, " + d.exercises.length + " Übungen.", true);
+  if (Array.isArray(d.foods)) S.foods = d.foods.filter(goodFood).slice(0, 2000);
+  note("Geladen: " + d.plans.length + " Pläne, " + d.exercises.length + " Übungen, " + S.foods.length + " Lebensmittel.", true);
+}
+function goodFood(f) {
+  const n = (v) => typeof v === "number" && Number.isFinite(v) && v >= 0;
+  return f && typeof f === "object" && typeof f.id === "number" && typeof f.name === "string" && f.name && n(f.kcal) && n(f.protein) && n(f.carbs) && n(f.fat);
 }
 function resultOf(w, noteText) {
   const ex = blocks(w).map((b) => ({ exercise_id: b.exercise_id, name: exName(b.exercise_id), sets: b.sets.filter((s) => s.done).map((s) => ({ reps: s.reps, weight: s.weight })) })).filter((e) => e.sets.length);
@@ -224,11 +234,53 @@ function pruneDrinks() {
   S.drinks = S.drinks.filter((d) => !d.sent || new Date(d.at).getTime() >= limit);
 }
 
+/* ---------- Essen ---------- */
+const MEALS = [["breakfast", "Frühstück"], ["lunch", "Mittag"], ["dinner", "Abend"], ["snack", "Snack"]];
+const GRAM_QUICK = [50, 100, 150, 200, 250, 300];
+const mealName = (k) => { const f = MEALS.find((x) => x[0] === k); return f ? f[1] : k; };
+function mealNow() { const n = new Date(), m = n.getHours() * 60 + n.getMinutes(); return m < 630 ? "breakfast" : m < 870 ? "lunch" : m < 1020 ? "snack" : "dinner"; }
+function mealsOf(day) { return S.meals.filter((m) => dayOf(new Date(m.at)) === day); }
+const r1 = (v) => Math.round(v * 10) / 10;
+const pn = (s) => { const v = parseFloat(String(s).replace(",", ".")); return Number.isFinite(v) ? v : null; };
+function foodValues(f, g) { const k = g / 100; return { kcal: r1(f.kcal * k), protein: r1(f.protein * k), carbs: r1(f.carbs * k), fat: r1(f.fat * k) }; }
+function mealText(m) { return m.name + (m.grams ? " " + nf.format(m.grams) + " g" : "") + " · " + nf.format(m.kcal) + " kcal"; }
+function mealFile(list) {
+  return { format: "fitplat-essen-v1", exported_at: new Date().toISOString(), meals: list.map((m) => {
+    const o = { id: m.id, at: m.at, meal: m.meal, name: m.name, kcal: m.kcal, protein: m.protein, carbs: m.carbs, fat: m.fat };
+    if (m.grams) o.grams = m.grams;
+    return o;
+  }) };
+}
+async function sendMeals(list) {
+  if (!list.length) return note("Es gibt nichts zu senden.", false);
+  const d = new Date();
+  const name = "fitplat-essen-" + dayOf(d) + "_" + p2(d.getHours()) + p2(d.getMinutes()) + ".json";
+  const ok = await shareText(JSON.stringify(mealFile(list), null, 2), name);
+  if (ok) { const ids = new Set(list.map((x) => x.id)); for (const x of S.meals) if (ids.has(x.id)) x.sent = true; }
+}
+function pruneMeals() {
+  const limit = Date.now() - 30 * 86400000;
+  S.meals = S.meals.filter((m) => !m.sent || new Date(m.at).getTime() >= limit);
+}
+function recentFoods() {
+  const seen = new Set(), out = [];
+  for (const m of S.meals.slice().reverse()) {
+    if (!m.food_id || seen.has(m.food_id)) continue;
+    const f = S.foods.find((x) => x.id === m.food_id);
+    if (!f) continue;
+    seen.add(m.food_id); out.push(f);
+    if (out.length >= 6) break;
+  }
+  return out;
+}
+function pickFood(f) { eatFood = f; eatGrams = f.serving && f.serving > 0 ? f.serving : 100; eatFree = false; }
+
 /* ---------- Anzeige ---------- */
 async function commit() { await save(); render(); }
 function renderNav() {
   const items = [["train", "Training"]];
   if (S.cfg.drinks) items.push(["drink", "Trinken"]);
+  if (S.cfg.meals) items.push(["eat", "Essen"]);
   items.push(["set", "Einstellungen"]);
   if (!items.some((i) => i[0] === tab)) tab = "train";
   return h("div", { class: "nav" }, items.map((i) => h("button", { class: i[0] === tab ? "on" : "", onclick: () => { tab = i[0]; note("", true); render(); } }, i[1])));
@@ -238,6 +290,7 @@ function render() {
   if (picking) return renderPicker();
   app.append(renderNav());
   if (tab === "drink" && S.cfg.drinks) { titleEl.textContent = "Trinken"; return renderDrinks(); }
+  if (tab === "eat" && S.cfg.meals) { titleEl.textContent = "Essen"; return renderEat(); }
   if (tab === "set") { titleEl.textContent = "Einstellungen"; return renderSettings(); }
   if (S.active) { titleEl.textContent = S.active.title || "Training"; keepAwake(); return renderWorkout(); }
   restEl.textContent = ""; titleEl.textContent = "Fitplat Training";
@@ -261,7 +314,7 @@ function renderDrinks() {
     add.append(h("div", { class: "chips" }, COFFEE_PRESETS.map((c) => h("button", { class: c[1] === drinkMl && c[2] === drinkMilk ? "on" : "", onclick: () => { drinkMl = c[1]; drinkMilk = c[2]; render(); } }, c[0]))));
   }
   add.append(h("div", { class: "muted" }, "Wie viel?"));
-  add.append(h("div", { class: "chips" }, ML_QUICK.map((m) => h("button", { class: m === drinkMl ? "on" : "", onclick: () => { drinkMl = m; render(); } }, m + " ml"))));
+  add.append(h("div", { class: "chips" }, ML_QUICK.map((m) => h("button", { class: m === drinkMl ? "on" : "", onclick: () => { drinkMl = m; render(); } }, litre(m)))));
   add.append(h("div", { class: "step" },
     h("button", { onclick: () => { drinkMl = Math.max(10, drinkMl - 50); render(); }, "aria-label": "Menge weniger" }, "−"),
     h("output", null, nf.format(drinkMl) + " ml", h("small", null, "Menge")),
@@ -297,6 +350,82 @@ function renderDrinks() {
   app.append(send);
   app.append(msg());
 }
+function renderEat() {
+  if (!eatMeal) eatMeal = mealNow();
+  const today = mealsOf(todayKey());
+  const kcal = today.reduce((a, m) => a + m.kcal, 0), protein = today.reduce((a, m) => a + m.protein, 0);
+  app.append(h("div", { class: "card" }, h("h2", null, "Heute gegessen: " + nf.format(r1(kcal)) + " kcal"),
+    h("div", { class: "muted" }, today.length ? "Eiweiß " + nf.format(r1(protein)) + " g · " + today.length + (today.length === 1 ? " Eintrag" : " Einträge") : "Noch nichts eingetragen.")));
+  const add = h("div", { class: "card" }, h("h2", null, "Was hast du gegessen?"));
+  add.append(h("div", { class: "chips" }, MEALS.map((m) => h("button", { class: m[0] === eatMeal ? "on" : "", onclick: () => { eatMeal = m[0]; render(); } }, m[1]))));
+  if (eatFood) {
+    const f = eatFood, v = foodValues(f, eatGrams);
+    add.append(h("h2", null, f.name), h("div", { class: "muted" }, "pro 100 g: " + nf.format(f.kcal) + " kcal"));
+    add.append(h("div", { class: "muted" }, "Wie viel?"));
+    const chips = GRAM_QUICK.map((g) => h("button", { class: g === eatGrams ? "on" : "", onclick: () => { eatGrams = g; render(); } }, g + " g"));
+    if (f.serving && f.serving > 0 && !GRAM_QUICK.includes(f.serving)) chips.push(h("button", { class: f.serving === eatGrams ? "on" : "", onclick: () => { eatGrams = f.serving; render(); } }, "1 Portion (" + nf.format(f.serving) + " g)"));
+    add.append(h("div", { class: "chips" }, chips));
+    add.append(h("div", { class: "step" },
+      h("button", { onclick: () => { eatGrams = Math.max(5, eatGrams - 10); render(); }, "aria-label": "Menge weniger" }, "−"),
+      h("output", null, nf.format(eatGrams) + " g", h("small", null, "Menge")),
+      h("button", { onclick: () => { eatGrams = Math.min(2000, eatGrams + 10); render(); }, "aria-label": "Menge mehr" }, "+")));
+    add.append(h("div", { class: "muted" }, nf.format(v.kcal) + " kcal · Eiweiß " + nf.format(v.protein) + " g · Kohlenhydrate " + nf.format(v.carbs) + " g · Fett " + nf.format(v.fat) + " g"));
+    add.append(h("div", { class: "gap" }));
+    add.append(h("button", { class: "primary", onclick: async () => {
+      const item = { id: uid(), at: new Date().toISOString(), meal: eatMeal, name: f.name, grams: eatGrams, food_id: f.id, kcal: v.kcal, protein: v.protein, carbs: v.carbs, fat: v.fat, sent: false };
+      S.meals.push(item); pruneMeals(); eatFood = null; note(mealText(item) + " eingetragen.", true); await commit(); } }, "Eintragen"));
+    add.append(h("div", { class: "gap" }));
+    add.append(h("button", { class: "small", onclick: () => { eatFood = null; render(); } }, "Anderes Lebensmittel"));
+  } else {
+    const recent = recentFoods();
+    if (recent.length) {
+      add.append(h("div", { class: "muted" }, "Zuletzt gegessen:"));
+      add.append(h("div", { class: "chips" }, recent.map((f) => h("button", { onclick: () => { pickFood(f); render(); } }, f.name))));
+    }
+    if (S.foods.length) {
+      const q = h("input", { type: "search", placeholder: "Lebensmittel suchen", "aria-label": "Lebensmittel suchen" });
+      const list = h("div", null);
+      const fill = () => { list.replaceChildren(); const s = q.value.trim().toLowerCase(); if (!s) return;
+        S.foods.filter((f) => f.name.toLowerCase().includes(s)).slice(0, 8).forEach((f) =>
+          list.append(h("button", { class: "pick", onclick: () => { pickFood(f); render(); } }, f.name, h("div", { class: "muted" }, nf.format(f.kcal) + " kcal pro 100 g")))); };
+      q.addEventListener("input", fill);
+      add.append(q, list);
+    } else {
+      add.append(h("p", { class: "muted" }, "Noch keine Lebensmittel geladen. In fitplat unter Handy-Training „Plan fürs Handy“ speichern und hier im Reiter Training laden. Du kannst auch unten ohne Liste eintragen."));
+    }
+    add.append(h("div", { class: "gap" }));
+    if (!eatFree) add.append(h("button", { class: "small", onclick: () => { eatFree = true; render(); } }, "Ohne Liste eintragen"));
+    else {
+      const name = h("input", { type: "text", placeholder: "Name (z. B. Pizza)", "aria-label": "Name" });
+      const nums = [["kcal", "Kalorien (kcal)"], ["protein", "Eiweiß (g)"], ["carbs", "Kohlenhydrate (g)"], ["fat", "Fett (g)"]].map((x) => [x[0], h("input", { type: "text", inputmode: "decimal", placeholder: x[1], "aria-label": x[1] })]);
+      add.append(name); for (const n of nums) add.append(h("div", { class: "gap" }), n[1]);
+      add.append(h("div", { class: "gap" }), h("button", { class: "primary", onclick: async () => {
+        const label = name.value.trim().replace(/\s+/g, " ");
+        if (!label) { note("Bitte einen Namen eingeben.", false); return render(); }
+        const val = {}; for (const n of nums) { const raw = n[1].value.trim(); val[n[0]] = raw ? pn(raw) : (n[0] === "kcal" ? null : 0); }
+        if (val.kcal === null || val.kcal < 0 || val.kcal > 20000 || val.protein === null || val.carbs === null || val.fat === null || val.protein < 0 || val.carbs < 0 || val.fat < 0 || val.protein > 2000 || val.carbs > 2000 || val.fat > 2000) { note("Bitte gültige Zahlen eingeben (Kalorien sind nötig).", false); return render(); }
+        const item = { id: uid(), at: new Date().toISOString(), meal: eatMeal, name: label.slice(0, 120), kcal: r1(val.kcal), protein: r1(val.protein), carbs: r1(val.carbs), fat: r1(val.fat), sent: false };
+        S.meals.push(item); pruneMeals(); eatFree = false; note(mealText(item) + " eingetragen.", true); await commit(); } }, "Eintragen"));
+      add.append(h("div", { class: "gap" }), h("button", { class: "small", onclick: () => { eatFree = false; note("", true); render(); } }, "Abbrechen"));
+    }
+  }
+  app.append(add);
+  if (today.length) {
+    const list = h("div", { class: "card" }, h("h2", null, "Heute eingetragen"));
+    for (const m of today.slice().reverse()) list.append(h("div", { class: "line" },
+      h("span", null, new Date(m.at).toLocaleTimeString("de-DE", { hour: "2-digit", minute: "2-digit" }) + "  " + mealName(m.meal) + ": " + mealText(m) + (m.sent ? "  ✓" : "")),
+      h("button", { class: "bad small", onclick: async () => { if (confirm("Diesen Eintrag löschen?")) { S.meals = S.meals.filter((x) => x.id !== m.id); note("Gelöscht.", true); await commit(); } } }, "Löschen")));
+    app.append(list);
+  }
+  const open = S.meals.filter((m) => !m.sent);
+  const send = h("div", { class: "card" }, h("h2", null, open.length ? open.length + (open.length === 1 ? " Eintrag" : " Einträge") + " noch nicht in fitplat" : "Alles gesendet"),
+    h("p", { class: "muted" }, "Mit „Senden“ legst du eine Datei ab, am besten in den Eingangsordner. fitplat liest sie am Computer ein."));
+  send.append(h("button", { class: "primary", onclick: async () => { await sendMeals(open); await commit(); } }, "Essen senden / sichern"));
+  send.append(h("div", { class: "gap" }));
+  send.append(h("button", { class: "small", onclick: async () => { const from = Date.now() - 7 * 86400000; await sendMeals(S.meals.filter((m) => new Date(m.at).getTime() >= from)); await commit(); } }, "Letzte 7 Tage nochmal senden"));
+  app.append(send);
+  app.append(msg());
+}
 function renderSettings() {
   const opt = (label, checked, disabled, onchange) => h("label", { class: "opt" }, h("input", { type: "checkbox", checked: checked, disabled: disabled, onchange: onchange }), label);
   const card = h("div", { class: "card" }, h("h2", null, "Trinken"));
@@ -306,7 +435,11 @@ function renderSettings() {
   card.append(h("div", { class: "muted" }, "Milchsorte für Kaffee und Tee mit Milch:"));
   card.append(h("div", { class: "kinds" }, FATS.map((f) => h("button", { class: f[0] === S.cfg.fat ? "on" : "", disabled: !S.cfg.drinks, onclick: async () => { S.cfg.fat = f[0]; await commit(); } }, f[1]))));
   app.append(card);
-  app.append(h("div", { class: "card" }, h("h2", null, "Bald"), h("p", { class: "muted" }, "Essen eintragen, Einkaufsliste und Timer für Essen und Trinken kommen in den nächsten Schritten. Sie bekommen hier ebenfalls einen Schalter.")));
+  const eat = h("div", { class: "card" }, h("h2", null, "Essen"));
+  eat.append(opt("Essen eintragen (Reiter „Essen“)", S.cfg.meals, false, async (e) => { S.cfg.meals = e.target.checked; if (!S.cfg.meals && tab === "eat") tab = "set"; await commit(); }));
+  eat.append(h("div", { class: "muted" }, "Lebensmittel: " + S.foods.length + " geladen (kommen mit der Plan-Datei aus fitplat)."));
+  app.append(eat);
+  app.append(h("div", { class: "card" }, h("h2", null, "Bald"), h("p", { class: "muted" }, "Einkaufsliste und Timer für Essen und Trinken kommen in den nächsten Schritten. Sie bekommen hier ebenfalls einen Schalter.")));
   app.append(h("p", { class: "muted" }, "App: " + APP_STAND));
 }
 function renderHome() {
@@ -328,7 +461,7 @@ function renderHome() {
       h("div", { class: "gap" }), h("button", { class: "primary", onclick: async () => { await sendResults(out); render(); } }, "Ergebnisse senden / sichern"),
       h("div", { class: "gap" }), h("button", { class: "small", onclick: async () => { if (confirm("Hast du die Ergebnisse in fitplat eingelesen? Dann werden sie hier gelöscht.")) { S.outbox = []; note("Erledigt.", true); await commit(); } } }, "In fitplat eingelesen – hier löschen")));
   }
-  app.append(h("div", { class: "card" }, h("h2", null, "Plan laden"),
+  app.append(h("div", { class: "card" }, h("h2", null, "Plan und Lebensmittel laden"),
     h("p", { class: "muted" }, S.imported_at ? "Zuletzt geladen: " + new Date(S.imported_at).toLocaleString("de-DE") : "Noch nichts geladen."),
     h("button", { onclick: () => imp.click() }, "Plan-Datei wählen"), imp, h("div", { class: "gap" }), paste,
     h("div", { class: "gap" }), h("button", { class: "small", onclick: async () => { if (paste.value.trim()) { importPlan(paste.value); await commit(); } } }, "Text übernehmen")));
