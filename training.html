@@ -66,10 +66,17 @@ const nf = new Intl.NumberFormat("de-DE", { maximumFractionDigits: 2 });
 const num = (v) => (v === null || v === undefined ? "–" : nf.format(v));
 const KINDS = [["water", "Wasser"], ["sweet", "Mit Zucker"], ["light", "Ohne Zucker"], ["tea", "Tee"], ["coffee", "Kaffee"]];
 const ML_QUICK = [150, 200, 250, 330, 500, 750];
+const MILK_QUICK = [0, 30, 50, 100, 150, 200];
+const SUGAR_QUICK = [0, 0.5, 1, 2, 3];
+const WITH_ADD = ["coffee", "tea"];
+/* Schnellwahl für Kaffee: Gesamtmenge und Milchanteil sind Richtwerte, änderbar. */
+const COFFEE_PRESETS = [["Espresso", 40, 0], ["Cappuccino", 180, 100], ["Latte macchiato", 300, 200], ["Milchkaffee", 250, 125]];
+const APP_STAND = "Stand 28.11.2026: Getränke mit Milch und Zucker";
+const FATS = [["3.5", "3,5 %"], ["1.5", "1,5 %"]];
 const kindName = (k) => { const f = KINDS.find((x) => x[0] === k); return f ? f[1] : k; };
-let S = { rev: 0, plans: [], exercises: [], last: {}, imported_at: null, active: null, outbox: [], drinks: [], cfg: { drinks: true, kinds: {} } };
+let S = { rev: 0, plans: [], exercises: [], last: {}, imported_at: null, active: null, outbox: [], drinks: [], cfg: { drinks: true, kinds: {}, fat: "3.5" } };
 let openSet = null, draft = {}, message = "", good = "", restEnd = 0, restTimer = null, wake = null, picking = false, query = "";
-let tab = "train", drinkKind = null, drinkMl = 250;
+let tab = "train", drinkKind = null, drinkMl = 250, drinkMilk = 0, drinkSugar = 0;
 
 /* ---------- Speicher: IndexedDB + localStorage ---------- */
 function idb() {
@@ -108,6 +115,7 @@ function fixCfg() {
   if (!S.cfg.kinds || typeof S.cfg.kinds !== "object") S.cfg.kinds = {};
   for (const k of KINDS) if (typeof S.cfg.kinds[k[0]] !== "boolean") S.cfg.kinds[k[0]] = true;
   if (!Array.isArray(S.drinks)) S.drinks = [];
+  if (S.cfg.fat !== "3.5" && S.cfg.fat !== "1.5") S.cfg.fat = "3.5";
 }
 
 /* ---------- Hilfen ---------- */
@@ -189,9 +197,20 @@ const p2 = (n) => String(n).padStart(2, "0");
 const dayOf = (d) => d.getFullYear() + "-" + p2(d.getMonth() + 1) + "-" + p2(d.getDate());
 const todayKey = () => dayOf(new Date());
 function drinksOf(day) { return S.drinks.filter((d) => dayOf(new Date(d.at)) === day); }
+function drinkText(d) {
+  const extra = [];
+  if (d.milk > 0) extra.push("Milch " + nf.format(d.milk) + " ml");
+  if (d.sugar > 0) extra.push(nf.format(d.sugar) + " TL Zucker");
+  return kindName(d.kind) + " " + nf.format(d.ml) + " ml" + (extra.length ? " (" + extra.join(", ") + ")" : "");
+}
 function enabledKinds() { return KINDS.filter((k) => S.cfg.kinds[k[0]]); }
 function drinkFile(list) {
-  return { format: "fitplat-drinks-v1", exported_at: new Date().toISOString(), drinks: list.map((d) => ({ id: d.id, at: d.at, kind: d.kind, ml: d.ml })) };
+  return { format: "fitplat-drinks-v1", exported_at: new Date().toISOString(), drinks: list.map((d) => {
+    const o = { id: d.id, at: d.at, kind: d.kind, ml: d.ml };
+    if (d.milk > 0) { o.milk_ml = d.milk; o.milk_fat = d.fat || "3.5"; }
+    if (d.sugar > 0) o.sugar_tsp = d.sugar;
+    return o;
+  }) };
 }
 async function sendDrinks(list) {
   if (!list.length) return note("Es gibt nichts zu senden.", false);
@@ -236,21 +255,36 @@ function renderDrinks() {
   app.append(head);
   if (!kinds.length) { app.append(h("div", { class: "card" }, h("p", { class: "muted" }, "Alle Getränkearten sind in den Einstellungen ausgeschaltet."))); app.append(msg()); return; }
   const add = h("div", { class: "card" }, h("h2", null, "Was hast du getrunken?"));
-  add.append(h("div", { class: "kinds" }, kinds.map((k) => h("button", { class: k[0] === drinkKind ? "on" : "", onclick: () => { drinkKind = k[0]; render(); } }, k[1]))));
+  add.append(h("div", { class: "kinds" }, kinds.map((k) => h("button", { class: k[0] === drinkKind ? "on" : "", onclick: () => { drinkKind = k[0]; if (!WITH_ADD.includes(k[0])) { drinkMilk = 0; drinkSugar = 0; } render(); } }, k[1]))));
+  if (drinkKind === "coffee") {
+    add.append(h("div", { class: "muted" }, "Schnellwahl (Richtwerte, du kannst sie unten ändern):"));
+    add.append(h("div", { class: "chips" }, COFFEE_PRESETS.map((c) => h("button", { class: c[1] === drinkMl && c[2] === drinkMilk ? "on" : "", onclick: () => { drinkMl = c[1]; drinkMilk = c[2]; render(); } }, c[0]))));
+  }
   add.append(h("div", { class: "muted" }, "Wie viel?"));
   add.append(h("div", { class: "chips" }, ML_QUICK.map((m) => h("button", { class: m === drinkMl ? "on" : "", onclick: () => { drinkMl = m; render(); } }, m + " ml"))));
   add.append(h("div", { class: "step" },
     h("button", { onclick: () => { drinkMl = Math.max(10, drinkMl - 50); render(); }, "aria-label": "Menge weniger" }, "−"),
     h("output", null, nf.format(drinkMl) + " ml", h("small", null, "Menge")),
     h("button", { onclick: () => { drinkMl = Math.min(5000, drinkMl + 50); render(); }, "aria-label": "Menge mehr" }, "+")));
+  if (WITH_ADD.includes(drinkKind)) {
+    if (drinkMilk > drinkMl) drinkMilk = drinkMl;
+    add.append(h("div", { class: "muted" }, "Davon Milch (ml, Sorte " + (S.cfg.fat === "1.5" ? "1,5 %" : "3,5 %") + " – in den Einstellungen wählbar):"));
+    add.append(h("div", { class: "chips" }, MILK_QUICK.filter((m) => m <= drinkMl).map((m) => h("button", { class: m === drinkMilk ? "on" : "", onclick: () => { drinkMilk = m; render(); } }, m === 0 ? "keine" : m + " ml"))));
+    add.append(h("div", { class: "muted" }, "Zucker (Teelöffel):"));
+    add.append(h("div", { class: "chips" }, SUGAR_QUICK.map((s) => h("button", { class: s === drinkSugar ? "on" : "", onclick: () => { drinkSugar = s; render(); } }, s === 0 ? "keiner" : nf.format(s)))));
+  }
   add.append(h("button", { class: "primary", onclick: async () => {
-    S.drinks.push({ id: uid(), at: new Date().toISOString(), kind: drinkKind, ml: drinkMl, sent: false });
-    pruneDrinks(); note(nf.format(drinkMl) + " ml " + kindName(drinkKind) + " eingetragen.", true); await commit(); } }, "Eintragen"));
+    const withAdd = WITH_ADD.includes(drinkKind);
+    const item = { id: uid(), at: new Date().toISOString(), kind: drinkKind, ml: drinkMl, sent: false };
+    if (withAdd && drinkMilk > 0) { item.milk = drinkMilk; item.fat = S.cfg.fat; }
+    if (withAdd && drinkSugar > 0) item.sugar = drinkSugar;
+    S.drinks.push(item);
+    pruneDrinks(); note(drinkText(item) + " eingetragen.", true); await commit(); } }, "Eintragen"));
   app.append(add);
   if (today.length) {
     const list = h("div", { class: "card" }, h("h2", null, "Heute eingetragen"));
     for (const d of today.slice().reverse()) list.append(h("div", { class: "line" },
-      h("span", null, new Date(d.at).toLocaleTimeString("de-DE", { hour: "2-digit", minute: "2-digit" }) + "  " + kindName(d.kind) + " " + nf.format(d.ml) + " ml" + (d.sent ? "  ✓" : "")),
+      h("span", null, new Date(d.at).toLocaleTimeString("de-DE", { hour: "2-digit", minute: "2-digit" }) + "  " + drinkText(d) + (d.sent ? "  ✓" : "")),
       h("button", { class: "bad small", onclick: async () => { if (confirm("Diesen Eintrag löschen?")) { S.drinks = S.drinks.filter((x) => x.id !== d.id); note("Gelöscht.", true); await commit(); } } }, "Löschen")));
     app.append(list);
   }
@@ -269,8 +303,11 @@ function renderSettings() {
   card.append(opt("Trinken eintragen (Reiter „Trinken“)", S.cfg.drinks, false, async (e) => { S.cfg.drinks = e.target.checked; if (!S.cfg.drinks && tab === "drink") tab = "set"; await commit(); }));
   card.append(h("div", { class: "muted" }, "Diese Getränkearten sollen zur Auswahl stehen:"));
   for (const k of KINDS) card.append(opt(k[1], S.cfg.kinds[k[0]], !S.cfg.drinks, async (e) => { S.cfg.kinds[k[0]] = e.target.checked; await commit(); }));
+  card.append(h("div", { class: "muted" }, "Milchsorte für Kaffee und Tee mit Milch:"));
+  card.append(h("div", { class: "kinds" }, FATS.map((f) => h("button", { class: f[0] === S.cfg.fat ? "on" : "", disabled: !S.cfg.drinks, onclick: async () => { S.cfg.fat = f[0]; await commit(); } }, f[1]))));
   app.append(card);
   app.append(h("div", { class: "card" }, h("h2", null, "Bald"), h("p", { class: "muted" }, "Essen eintragen, Einkaufsliste und Timer für Essen und Trinken kommen in den nächsten Schritten. Sie bekommen hier ebenfalls einen Schalter.")));
+  app.append(h("p", { class: "muted" }, "App: " + APP_STAND));
 }
 function renderHome() {
   const imp = h("input", { type: "file", style: "display:none" });
