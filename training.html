@@ -72,10 +72,10 @@ const SUGAR_QUICK = [0, 0.5, 1, 2, 3];
 const WITH_ADD = ["coffee", "tea"];
 /* Schnellwahl für Kaffee: Gesamtmenge und Milchanteil sind Richtwerte, änderbar. */
 const COFFEE_PRESETS = [["Espresso", 40, 0], ["Cappuccino", 180, 100], ["Latte macchiato", 300, 200], ["Milchkaffee", 250, 125]];
-const APP_STAND = "Stand 29.11.2026 c: Ernährungsplan zum Abhaken";
+const APP_STAND = "Stand 29.11.2026 d: Strichcode scannen";
 const FATS = [["3.5", "3,5 %"], ["1.5", "1,5 %"]];
 const kindName = (k) => { const f = KINDS.find((x) => x[0] === k); return f ? f[1] : k; };
-let S = { rev: 0, plans: [], exercises: [], last: {}, imported_at: null, active: null, outbox: [], drinks: [], foods: [], meals: [], mealplans: [], ticks: {}, cfg: { drinks: true, meals: true, kinds: {}, fat: "3.5" } };
+let S = { rev: 0, plans: [], exercises: [], last: {}, imported_at: null, active: null, outbox: [], drinks: [], foods: [], myfoods: [], meals: [], mealplans: [], ticks: {}, cfg: { drinks: true, meals: true, kinds: {}, fat: "3.5" } };
 let openSet = null, draft = {}, message = "", good = "", restEnd = 0, restTimer = null, wake = null, picking = false, query = "";
 let tab = "train", drinkKind = null, drinkMl = 250, drinkMilk = 0, drinkSugar = 0;
 let eatMeal = null, eatFood = null, eatGrams = 100, eatFree = false, eatDraft = { name: "", kcal: "", protein: "", carbs: "", fat: "" };
@@ -119,6 +119,8 @@ function fixCfg() {
   for (const k of KINDS) if (typeof S.cfg.kinds[k[0]] !== "boolean") S.cfg.kinds[k[0]] = true;
   if (!Array.isArray(S.drinks)) S.drinks = [];
   if (!Array.isArray(S.foods)) S.foods = [];
+  if (!Array.isArray(S.myfoods)) S.myfoods = [];
+  S.myfoods = S.myfoods.filter((f) => f && typeof f === "object" && typeof f.id === "string" && typeof f.name === "string" && typeof f.barcode === "string");
   if (!Array.isArray(S.meals)) S.meals = [];
   if (!Array.isArray(S.mealplans)) S.mealplans = [];
   if (!S.ticks || typeof S.ticks !== "object" || Array.isArray(S.ticks)) S.ticks = {};
@@ -178,6 +180,8 @@ function importPlan(text) {
   if (!d || d.format !== "fitplat-plan-v1" || !Array.isArray(d.plans) || !Array.isArray(d.exercises)) return note("Das ist keine Plan-Datei von fitplat.", false);
   S.plans = d.plans; S.exercises = d.exercises; S.last = d.last && typeof d.last === "object" ? d.last : {}; S.imported_at = new Date().toISOString();
   if (Array.isArray(d.foods)) S.foods = d.foods.filter(goodFood).slice(0, 2000);
+  /* Hat fitplat ein selbst erfasstes Lebensmittel inzwischen in der Liste, braucht das Handy keine eigene Kopie mehr. */
+  S.myfoods = S.myfoods.filter((m) => !S.foods.some((f) => f.barcode && sameCode(f.barcode, m.barcode)));
   if (Array.isArray(d.mealplans)) S.mealplans = d.mealplans.filter(goodMealPlan).slice(0, 8).map((p) => ({ id: p.id, name: p.name, days: p.days.map((day) => day.filter(goodPlanItem).slice(0, 40)) }));
   note("Geladen: " + d.plans.length + " Pläne, " + d.exercises.length + " Übungen, " + S.foods.length + " Lebensmittel, " + S.mealplans.length + (S.mealplans.length === 1 ? " Essensplan." : " Essenspläne."), true);
 }
@@ -255,10 +259,302 @@ const pn = (s) => { const v = parseFloat(String(s).replace(",", ".")); return Nu
 function foodValues(f, g) { const k = g / 100; return { kcal: r1(f.kcal * k), protein: r1(f.protein * k), carbs: r1(f.carbs * k), fat: r1(f.fat * k) }; }
 function mealText(m) { if (m.open) return m.name + " · Werte fehlen"; return m.name + (m.grams ? " " + nf.format(m.grams) + " g" : "") + " · " + nf.format(m.kcal) + " kcal"; }
 const fold = (s) => String(s).toLowerCase().normalize("NFD").replace(/[\u0300-\u036f]/g, "").replace(/ß/g, "ss");
+/* EAN-BEGIN */
+/* Strichcode-Leser für EAN-13, EAN-8 und UPC-A ohne fremde Bibliothek.
+   Eingabe: Graustufen (Uint8Array, Breite w, Höhe h). Ausgabe: Ziffern oder null. */
+const EAN = (() => {
+  const L = ["0001101", "0011001", "0010011", "0111101", "0100011", "0110001", "0101111", "0111011", "0110111", "0001011"];
+  const R = L.map((p) => p.split("").map((c) => (c === "0" ? "1" : "0")).join(""));
+  const G = R.map((p) => p.split("").reverse().join(""));
+  const PARITY = ["LLLLLL", "LLGLGG", "LLGGLG", "LLGGGL", "LGLLGG", "LGGLLG", "LGGGLL", "LGLGLG", "LGLGGL", "LGGLGL"];
+  const runsOf = (bits) => { const out = []; let c = bits[0], n = 0; for (const b of bits) { if (b === c) n++; else { out.push(n); c = b; n = 1; } } out.push(n); return out; };
+  const CL = L.map(runsOf), CG = G.map(runsOf), CR = R.map(runsOf);
+  function digit(widths, tables) {
+    const total = widths[0] + widths[1] + widths[2] + widths[3];
+    if (total <= 0) return null;
+    const k = 7 / total;
+    let best = 99, found = null;
+    for (const [kind, table] of tables) for (let d = 0; d < 10; d++) {
+      const c = table[d]; let e = 0;
+      for (let i = 0; i < 4; i++) e += Math.abs(widths[i] * k - c[i]);
+      if (e < best) { best = e; found = [d, kind]; }
+    }
+    return best < 1.15 ? found : null;
+  }
+  function checkOk(s) {
+    let sum = 0;
+    for (let i = 0; i < s.length - 1; i++) sum += Number(s[i]) * ((s.length - i) % 2 === 0 ? 3 : 1);
+    return (10 - (sum % 10)) % 10 === Number(s[s.length - 1]);
+  }
+  /* runs: Folge von Längen, dark[i] = ist Balken. Sucht ab Balken-Lauf i. */
+  function decodeAt(runs, i, count) {
+    const need = count === 13 ? 59 : 43;
+    if (i + need > runs.length) return null;
+    const unit = (runs[i] + runs[i + 1] + runs[i + 2]) / 3;
+    for (let j = 0; j < 3; j++) if (runs[i + j] < unit * 0.55 || runs[i + j] > unit * 1.8) return null;
+    const half = count === 13 ? 6 : 4;
+    let p = i + 3, digits = "", pattern = "";
+    for (let d = 0; d < half; d++, p += 4) {
+      const hit = digit(runs.slice(p, p + 4), count === 13 ? [["L", CL], ["G", CG]] : [["L", CL]]);
+      if (!hit) return null;
+      digits += hit[0]; pattern += hit[1];
+    }
+    const mid = runs.slice(p, p + 5), mu = (mid[0] + mid[1] + mid[2] + mid[3] + mid[4]) / 5;
+    for (const m of mid) if (m < mu * 0.45 || m > mu * 2.0) return null;
+    p += 5;
+    for (let d = 0; d < half; d++, p += 4) {
+      const hit = digit(runs.slice(p, p + 4), [["R", CR]]);
+      if (!hit) return null;
+      digits += hit[0];
+    }
+    const end = [runs[p], runs[p + 1], runs[p + 2]];
+    for (const e of end) if (e < unit * 0.4 || e > unit * 2.2) return null;
+    if (count === 13) {
+      const first = PARITY.indexOf(pattern);
+      if (first < 0) return null;
+      digits = String(first) + digits;
+    }
+    return checkOk(digits) ? digits : null;
+  }
+  function decodeRuns(runs) {
+    for (let i = 0; i + 43 <= runs.length; i += 2) {
+      const a = decodeAt(runs, i, 13) || decodeAt(runs, i, 8);
+      if (a) return a;
+    }
+    return null;
+  }
+  /* Eine Bildzeile: Schwelle = Mitte zwischen dunkelstem und hellstem Wert der
+     Umgebung (robust gegen Schatten), danach Lauflängen. */
+  function lineRuns(line) {
+    const n = line.length, win = Math.max(40, Math.round(n / 5)), half = win >> 1, B = 8;
+    const sm = new Float64Array(n);
+    for (let i = 0; i < n; i++) sm[i] = (line[Math.max(0, i - 1)] + 2 * line[i] + line[Math.min(n - 1, i + 1)]) / 4;
+    const nb = Math.ceil(n / B), bmin = new Float64Array(nb).fill(255), bmax = new Float64Array(nb);
+    for (let i = 0; i < n; i++) { const k = (i / B) | 0; if (sm[i] < bmin[k]) bmin[k] = sm[i]; if (sm[i] > bmax[k]) bmax[k] = sm[i]; }
+    const runs = []; let cur = null, len = 0;
+    for (let i = 0; i < n; i++) {
+      const k0 = Math.max(0, ((i - half) / B) | 0), k1 = Math.min(nb - 1, ((i + half) / B) | 0);
+      let lo = 255, hi = 0;
+      for (let k = k0; k <= k1; k++) { if (bmin[k] < lo) lo = bmin[k]; if (bmax[k] > hi) hi = bmax[k]; }
+      const dark = hi - lo > 30 && sm[i] < (lo + hi) / 2;
+      if (cur === null) { cur = dark; len = 1; continue; }
+      if (dark === cur) len++; else { runs.push([cur, len]); cur = dark; len = 1; }
+    }
+    runs.push([cur, len]);
+    /* Zählt erst ab dem ersten Balken. */
+    const out = []; let seen = false;
+    for (const [d, l] of runs) { if (!seen) { if (!d) continue; seen = true; } out.push([d, l]); }
+    return out;
+  }
+  /* Gedruckte Balken sind oft zu dünn oder zu dick: probiere einen Ausgleich. */
+  const BIAS = [0, 1, -1, 2, -2, 0.5, -0.5, 1.5, 3];
+  function decodeLine(line) {
+    const pairs = lineRuns(line);
+    if (pairs.length < 43) return null;
+    for (const bias of BIAS) {
+      const lens = pairs.map((p) => (p[0] ? p[1] + bias : p[1] - bias));
+      if (lens.some((l) => l < 0.4)) continue;
+      const forward = decodeRuns(lens);
+      if (forward) return forward;
+      /* Kopfüber: Reihenfolge umkehren, vorn muss wieder ein Balken stehen. */
+      const rev = lens.slice().reverse();
+      const hit = decodeRuns(pairs[pairs.length - 1][0] ? rev : rev.slice(1));
+      if (hit) return hit;
+    }
+    return null;
+  }
+  function sample(gray, w, h, x, y) {
+    if (x < 0 || y < 0 || x > w - 1 || y > h - 1) return 255;
+    const x0 = x | 0, y0 = y | 0, fx = x - x0, fy = y - y0, x1 = Math.min(w - 1, x0 + 1), y1 = Math.min(h - 1, y0 + 1);
+    return gray[y0 * w + x0] * (1 - fx) * (1 - fy) + gray[y0 * w + x1] * fx * (1 - fy) + gray[y1 * w + x0] * (1 - fx) * fy + gray[y1 * w + x1] * fx * fy;
+  }
+  /* Mehrere Zeilen quer durchs Bild: erst waagerecht und senkrecht (schnell),
+     dann schräg, weil gebogene oder schief gehaltene Packungen so aussehen. */
+  function decode(gray, w, h, slanted) {
+    const rowsAt = [0.5, 0.42, 0.58, 0.34, 0.66, 0.26, 0.74, 0.18, 0.82, 0.1, 0.9];
+    const line = new Uint8Array(w);
+    for (const f of rowsAt) {
+      const y = Math.min(h - 1, Math.max(0, Math.round(f * h)));
+      for (let x = 0; x < w; x++) line[x] = gray[y * w + x];
+      const hit = decodeLine(line);
+      if (hit) return hit;
+    }
+    const col = new Uint8Array(h);
+    for (const f of rowsAt) {
+      const x = Math.min(w - 1, Math.max(0, Math.round(f * w)));
+      for (let y = 0; y < h; y++) col[y] = gray[y * w + x];
+      const hit = decodeLine(col);
+      if (hit) return hit;
+    }
+    if (slanted === false) return null;
+    const n = Math.round(Math.min(Math.hypot(w, h) * 0.9, Math.max(w, h))), out = new Uint8Array(n);
+    const centres = [[0.5, 0.5], [0.5, 0.35], [0.5, 0.65], [0.35, 0.5], [0.65, 0.5]];
+    for (let deg = 12; deg < 180; deg += 12) {
+      if (deg === 90) continue;
+      const dx = Math.cos((deg * Math.PI) / 180), dy = Math.sin((deg * Math.PI) / 180);
+      for (const [fx, fy] of centres) {
+        const cx = fx * w, cy = fy * h;
+        for (let i = 0; i < n; i++) { const t = i - n / 2; out[i] = sample(gray, w, h, cx + dx * t, cy + dy * t); }
+        const hit = decodeLine(out);
+        if (hit) return hit;
+      }
+    }
+    return null;
+  }
+  function valid(code) {
+    return /^\d+$/.test(code) && (code.length === 13 || code.length === 8 || code.length === 12) && checkOk(code.length === 12 ? "0" + code : code);
+  }
+  return { decode, decodeLine, valid, checkOk };
+})();
+/* EAN-END */
+
+/* ---------- Strichcode scannen ---------- */
+let scanOn = false, cam = null, eatNew = null, detector = null;
+try { if ("BarcodeDetector" in window) detector = new BarcodeDetector({ formats: ["ean_13", "ean_8", "upc_a"] }); } catch (e) { detector = null; }
+const digitsOf = (c) => String(c).replace(/\D/g, "");
+const sameCode = (a, b) => { const x = digitsOf(a).replace(/^0+/, ""), y = digitsOf(b).replace(/^0+/, ""); return x !== "" && x === y; };
+const allFoods = () => S.foods.concat(S.myfoods);
+function foodByCode(code) { return allFoods().find((f) => f.barcode && sameCode(f.barcode, code)) || null; }
+function newFoodOf(f) {
+  const o = { barcode: f.barcode, name: f.pname || f.name, brand: f.brand || "", kcal: f.kcal, protein: f.protein, carbs: f.carbs, fat: f.fat };
+  for (const k of ["sugar", "salt", "serving"]) if (f[k] !== undefined) o[k] = f[k];
+  return o;
+}
+function stopCam() {
+  if (!cam) return;
+  cam.alive = false;
+  if (cam.timer) clearTimeout(cam.timer);
+  try { if (cam.stream) cam.stream.getTracks().forEach((t) => t.stop()); } catch (e) {}
+  cam = null;
+}
+function leaveScan() { stopCam(); scanOn = false; }
+function scanStatus(text) { const el = document.getElementById("scanstatus"); if (el) el.textContent = text; }
+function gotCode(code) {
+  leaveScan();
+  const f = foodByCode(code);
+  if (f) { pickFood(f); note("Gefunden: " + f.name, true); }
+  else { eatNew = { barcode: code, name: "", brand: "", kcal: "", protein: "", carbs: "", fat: "", sugar: "", salt: "", serving: "" }; note("", true); }
+  render();
+}
+function submitCode(raw) {
+  const code = digitsOf(raw);
+  if (!EAN.valid(code)) return scanStatus("Diese Nummer stimmt nicht (Prüfziffer). Bitte die Ziffern noch einmal ansehen.");
+  gotCode(code.length === 12 ? "0" + code : code);
+}
+function grayOf(source, sw, sh, maxSide) {
+  const s = Math.min(1, maxSide / Math.max(sw, sh)), w = Math.max(1, Math.round(sw * s)), h2 = Math.max(1, Math.round(sh * s));
+  const cv = grayOf.cv || (grayOf.cv = document.createElement("canvas"));
+  cv.width = w; cv.height = h2;
+  const cx = cv.getContext("2d", { willReadFrequently: true });
+  cx.drawImage(source, 0, 0, w, h2);
+  const px = cx.getImageData(0, 0, w, h2).data, g = new Uint8Array(w * h2);
+  for (let i = 0, j = 0; j < g.length; i += 4, j++) g[j] = (px[i] * 77 + px[i + 1] * 151 + px[i + 2] * 28) >> 8;
+  return { g, w, h: h2 };
+}
+async function readPhoto(file) {
+  scanStatus("Das Foto wird gelesen …");
+  try {
+    const bmp = await createImageBitmap(file);
+    const im = grayOf(bmp, bmp.width, bmp.height, 2400);
+    const code = EAN.decode(im.g, im.w, im.h);
+    if (code) return submitCode(code);
+  } catch (e) {}
+  scanStatus("Im Foto wurde kein Strichcode erkannt. Gehe näher heran oder tippe die Nummer ein.");
+}
+function scanLoop(c) {
+  let n = 0;
+  const step = async () => {
+    if (cam !== c || !c.alive) return;
+    const video = document.getElementById("scanvideo");
+    let code = null;
+    try {
+      if (video && video.readyState >= 2 && video.videoWidth) {
+        if (detector) { const r = await detector.detect(video); if (r.length && EAN.valid(r[0].rawValue)) code = r[0].rawValue; }
+        if (!code && (!detector || n % 3 === 2)) { const im = grayOf(video, video.videoWidth, video.videoHeight, 1600); code = EAN.decode(im.g, im.w, im.h); }
+      }
+    } catch (e) {}
+    n++;
+    if (cam !== c || !c.alive) return;
+    if (code) return submitCode(code);
+    c.timer = setTimeout(step, 100);
+  };
+  step();
+}
+async function openCamera() {
+  if (cam || !scanOn) return;
+  const video = document.getElementById("scanvideo");
+  if (!video) return;
+  if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) return scanStatus("Die Kamera ist hier nicht verfügbar. Mache ein Foto oder tippe die Nummer ein.");
+  const c = { alive: true, stream: null, timer: null };
+  cam = c;
+  try {
+    const stream = await navigator.mediaDevices.getUserMedia({ audio: false, video: { facingMode: { ideal: "environment" }, width: { ideal: 1920 }, height: { ideal: 1080 } } });
+    if (cam !== c || !c.alive) { stream.getTracks().forEach((t) => t.stop()); return; }
+    c.stream = stream;
+    const v = document.getElementById("scanvideo");
+    if (!v) { stopCam(); return; }
+    v.srcObject = stream;
+    await v.play();
+    try { const tr = stream.getVideoTracks()[0], caps = tr.getCapabilities ? tr.getCapabilities() : {}; if (caps.focusMode && caps.focusMode.includes("continuous")) await tr.applyConstraints({ advanced: [{ focusMode: "continuous" }] }); } catch (e) {}
+    scanLoop(c);
+  } catch (e) {
+    if (cam === c) cam = null;
+    scanStatus(e && e.name === "NotAllowedError" ? "Die Kamera ist nicht erlaubt. Erlaube sie in den Einstellungen des iPhones oder tippe die Nummer ein." : "Die Kamera lässt sich nicht öffnen. Mache ein Foto oder tippe die Nummer ein.");
+  }
+}
+document.addEventListener("visibilitychange", () => { if (document.visibilityState === "visible" && scanOn) { stopCam(); openCamera(); } });
+function renderScan() {
+  const c = h("div", { class: "card" }, h("h2", null, "Strichcode scannen"));
+  const video = h("video", { id: "scanvideo", playsinline: true, muted: true, autoplay: true });
+  video.muted = true;
+  video.style.cssText = "width:100%;border-radius:12px;background:#000;max-height:46vh;object-fit:cover";
+  c.append(video, h("div", { class: "muted", id: "scanstatus" }, "Halte den Strichcode ruhig in die Mitte, etwa eine Handbreit entfernt."));
+  c.append(h("div", { class: "gap" }));
+  const file = h("input", { type: "file", accept: "image/*", capture: "environment", id: "scanfile" });
+  file.style.display = "none";
+  file.addEventListener("change", () => { if (file.files && file.files[0]) readPhoto(file.files[0]); });
+  c.append(file, h("button", { onclick: () => file.click() }, "Foto vom Strichcode machen"));
+  c.append(h("div", { class: "gap" }));
+  const num = h("input", { type: "text", inputmode: "numeric", placeholder: "Nummer unter dem Strichcode", "aria-label": "Nummer des Strichcodes", maxlength: "20", id: "scannum" });
+  c.append(num, h("div", { class: "gap" }), h("button", { onclick: () => submitCode(num.value) }, "Nummer prüfen"));
+  c.append(h("div", { class: "gap" }), h("button", { class: "bad", onclick: () => { leaveScan(); render(); } }, "Abbrechen"));
+  return c;
+}
+function renderNewFood() {
+  const d = eatNew;
+  const card = h("div", { class: "card" }, h("h2", null, "Neues Lebensmittel"),
+    h("div", { class: "muted" }, "Der Strichcode " + d.barcode + " ist noch nicht in der Liste. Trage die Werte von der Packung ein, immer je 100 g."));
+  const field = (key, ph, numeric) => {
+    const el = h("input", { type: "text", placeholder: ph, "aria-label": ph, value: d[key], maxlength: numeric ? "8" : "80" });
+    if (numeric) el.setAttribute("inputmode", "decimal");
+    el.addEventListener("input", () => { d[key] = el.value; });
+    return el;
+  };
+  const rows = [["name", "Name, z. B. Skyr Natur", false], ["brand", "Marke, freiwillig", false], ["kcal", "Kalorien (kcal) je 100 g", true], ["protein", "Eiweiß (g) je 100 g", true],
+    ["carbs", "Kohlenhydrate (g) je 100 g", true], ["fat", "Fett (g) je 100 g", true], ["sugar", "davon Zucker (g), freiwillig", true], ["salt", "Salz (g), freiwillig", true], ["serving", "Portion in g, freiwillig", true]];
+  for (const r of rows) card.append(h("div", { class: "gap" }), field(r[0], r[1], r[2]));
+  card.append(h("div", { class: "gap" }), h("button", { class: "primary", onclick: async () => {
+    const name = d.name.trim().replace(/\s+/g, " "), brand = d.brand.trim().replace(/\s+/g, " ");
+    const req = ["kcal", "protein", "carbs", "fat"].map((k) => pn(d[k]));
+    const opt = (k) => { const raw = d[k].trim(); return raw ? pn(raw) : undefined; };
+    if (!name) { note("Bitte einen Namen eingeben.", false); return render(); }
+    if (req.some((v) => v === null || v < 0) || req[0] > 1000 || req[1] > 100 || req[2] > 100 || req[3] > 100) { note("Bitte gültige Zahlen je 100 g eingeben (Kalorien bis 1000, Gramm bis 100).", false); return render(); }
+    const sugar = opt("sugar"), salt = opt("salt"), serving = opt("serving");
+    if ([sugar, salt, serving].some((v) => v === null || (v !== undefined && v < 0)) || (serving !== undefined && (serving < 1 || serving > 5000))) { note("Zucker, Salz und Portion müssen Zahlen sein (Portion 1 bis 5000 g).", false); return render(); }
+    const f = { id: "n-" + uid(), mine: true, barcode: d.barcode, pname: name, brand, name: brand ? name + " (" + brand + ")" : name, kcal: r1(req[0]), protein: r1(req[1]), carbs: r1(req[2]), fat: r1(req[3]) };
+    if (sugar !== undefined) f.sugar = r1(sugar);
+    if (salt !== undefined) f.salt = Math.round(salt * 100) / 100;
+    if (serving !== undefined) f.serving = Math.round(serving);
+    S.myfoods.push(f); eatNew = null; pickFood(f);
+    note(f.name + " gespeichert. Jetzt die Menge wählen.", true); await commit(); } }, "Speichern und eintragen"));
+  card.append(h("div", { class: "gap" }), h("button", { class: "bad", onclick: () => { eatNew = null; note("", true); render(); } }, "Abbrechen"));
+  return card;
+}
+
 function findFoods(text, max) {
   const s = fold(text).trim(); if (!s) return [];
   const out = [];
-  for (const f of S.foods) { const n = fold(f.name); const i = n.indexOf(s); if (i < 0) continue;
+  for (const f of allFoods()) { const n = fold(f.name); const i = n.indexOf(s); if (i < 0) continue;
     const before = i === 0 || /[\s(,\-\/]/.test(n[i - 1]), after = !/[a-z0-9]/.test(n[i + s.length] || " ");
     const rank = i === 0 ? (after ? 0 : 1) : before ? (after ? 2 : 3) : 4; out.push([rank, n.length, f]); }
   out.sort((a, b) => a[0] - b[0] || a[1] - b[1] || a[2].name.localeCompare(b[2].name, "de"));
@@ -269,6 +565,8 @@ function mealFile(list) {
     if (m.open) return { id: m.id, at: m.at, meal: m.meal, name: m.name, open: true };
     const o = { id: m.id, at: m.at, meal: m.meal, name: m.name, kcal: m.kcal, protein: m.protein, carbs: m.carbs, fat: m.fat };
     if (m.grams) o.grams = m.grams;
+    if (m.barcode) o.barcode = m.barcode;
+    if (m.new_food) o.new_food = m.new_food;
     return o;
   }) };
 }
@@ -287,7 +585,7 @@ function recentFoods() {
   const seen = new Set(), out = [];
   for (const m of S.meals.slice().reverse()) {
     if (!m.food_id || seen.has(m.food_id)) continue;
-    const f = S.foods.find((x) => x.id === m.food_id);
+    const f = allFoods().find((x) => x.id === m.food_id);
     if (!f) continue;
     seen.add(m.food_id); out.push(f);
     if (out.length >= 6) break;
@@ -307,6 +605,7 @@ function renderNav() {
   return h("div", { class: "nav" }, items.map((i) => h("button", { class: i[0] === tab ? "on" : "", onclick: () => { tab = i[0]; note("", true); render(); } }, i[1])));
 }
 function render() {
+  if ((scanOn || cam) && tab !== "eat") leaveScan();
   app.replaceChildren();
   if (picking) return renderPicker();
   app.append(renderNav());
@@ -414,6 +713,8 @@ function renderEat() {
   const kcal = full.reduce((a, m) => a + m.kcal, 0), protein = full.reduce((a, m) => a + m.protein, 0);
   app.append(h("div", { class: "card" }, h("h2", null, "Heute gegessen: " + nf.format(r1(kcal)) + " kcal"),
     h("div", { class: "muted" }, today.length ? "Eiweiß " + nf.format(r1(protein)) + " g · " + today.length + (today.length === 1 ? " Eintrag" : " Einträge") + (notes ? " (" + notes + (notes === 1 ? " Notiz" : " Notizen") + " ohne Werte, zählen noch nicht)" : "") : "Noch nichts eingetragen.")));
+  if (scanOn) { app.append(renderScan(), msg()); setTimeout(openCamera, 0); return; }
+  if (eatNew) { app.append(renderNewFood(), msg()); return; }
   const planned = planCard(); if (planned) app.append(planned);
   const add = h("div", { class: "card" }, h("h2", null, "Was hast du gegessen?"));
   add.append(h("div", { class: "chips" }, MEALS.map((m) => h("button", { class: m[0] === eatMeal ? "on" : "", onclick: () => { eatMeal = m[0]; render(); } }, m[1]))));
@@ -432,16 +733,19 @@ function renderEat() {
     add.append(h("div", { class: "gap" }));
     add.append(h("button", { class: "primary", onclick: async () => {
       const item = { id: uid(), at: new Date().toISOString(), meal: eatMeal, name: f.name, grams: eatGrams, food_id: f.id, kcal: v.kcal, protein: v.protein, carbs: v.carbs, fat: v.fat, sent: false };
+      if (f.barcode) item.barcode = f.barcode;
+      if (f.mine) item.new_food = newFoodOf(f);
       S.meals.push(item); pruneMeals(); eatFood = null; note(mealText(item) + " eingetragen.", true); await commit(); } }, "Eintragen"));
     add.append(h("div", { class: "gap" }));
     add.append(h("button", { class: "small", onclick: () => { eatFood = null; render(); } }, "Anderes Lebensmittel"));
   } else {
+    add.append(h("button", { class: "primary", onclick: () => { scanOn = true; note("", true); render(); } }, "Strichcode scannen"), h("div", { class: "gap" }));
     const recent = recentFoods();
     if (recent.length) {
       add.append(h("div", { class: "muted" }, "Zuletzt gegessen:"));
       add.append(h("div", { class: "chips" }, recent.map((f) => h("button", { onclick: () => { pickFood(f); render(); } }, f.name))));
     }
-    if (S.foods.length) {
+    if (allFoods().length) {
       const q = h("input", { type: "search", placeholder: "Lebensmittel suchen", "aria-label": "Lebensmittel suchen" });
       const list = h("div", null);
       const fill = () => { list.replaceChildren(); const found = findFoods(q.value, 20);
