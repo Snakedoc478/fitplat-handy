@@ -72,10 +72,10 @@ const SUGAR_QUICK = [0, 0.5, 1, 2, 3];
 const WITH_ADD = ["coffee", "tea"];
 /* Schnellwahl für Kaffee: Gesamtmenge und Milchanteil sind Richtwerte, änderbar. */
 const COFFEE_PRESETS = [["Espresso", 40, 0], ["Cappuccino", 180, 100], ["Latte macchiato", 300, 200], ["Milchkaffee", 250, 125]];
-const APP_STAND = "Stand 29.11.2026 b: Ein Formular, Werte freiwillig";
+const APP_STAND = "Stand 29.11.2026 c: Ernährungsplan zum Abhaken";
 const FATS = [["3.5", "3,5 %"], ["1.5", "1,5 %"]];
 const kindName = (k) => { const f = KINDS.find((x) => x[0] === k); return f ? f[1] : k; };
-let S = { rev: 0, plans: [], exercises: [], last: {}, imported_at: null, active: null, outbox: [], drinks: [], foods: [], meals: [], cfg: { drinks: true, meals: true, kinds: {}, fat: "3.5" } };
+let S = { rev: 0, plans: [], exercises: [], last: {}, imported_at: null, active: null, outbox: [], drinks: [], foods: [], meals: [], mealplans: [], ticks: {}, cfg: { drinks: true, meals: true, kinds: {}, fat: "3.5" } };
 let openSet = null, draft = {}, message = "", good = "", restEnd = 0, restTimer = null, wake = null, picking = false, query = "";
 let tab = "train", drinkKind = null, drinkMl = 250, drinkMilk = 0, drinkSugar = 0;
 let eatMeal = null, eatFood = null, eatGrams = 100, eatFree = false, eatDraft = { name: "", kcal: "", protein: "", carbs: "", fat: "" };
@@ -120,6 +120,8 @@ function fixCfg() {
   if (!Array.isArray(S.drinks)) S.drinks = [];
   if (!Array.isArray(S.foods)) S.foods = [];
   if (!Array.isArray(S.meals)) S.meals = [];
+  if (!Array.isArray(S.mealplans)) S.mealplans = [];
+  if (!S.ticks || typeof S.ticks !== "object" || Array.isArray(S.ticks)) S.ticks = {};
   if (S.cfg.fat !== "3.5" && S.cfg.fat !== "1.5") S.cfg.fat = "3.5";
 }
 
@@ -176,8 +178,16 @@ function importPlan(text) {
   if (!d || d.format !== "fitplat-plan-v1" || !Array.isArray(d.plans) || !Array.isArray(d.exercises)) return note("Das ist keine Plan-Datei von fitplat.", false);
   S.plans = d.plans; S.exercises = d.exercises; S.last = d.last && typeof d.last === "object" ? d.last : {}; S.imported_at = new Date().toISOString();
   if (Array.isArray(d.foods)) S.foods = d.foods.filter(goodFood).slice(0, 2000);
-  note("Geladen: " + d.plans.length + " Pläne, " + d.exercises.length + " Übungen, " + S.foods.length + " Lebensmittel.", true);
+  if (Array.isArray(d.mealplans)) S.mealplans = d.mealplans.filter(goodMealPlan).slice(0, 8).map((p) => ({ id: p.id, name: p.name, days: p.days.map((day) => day.filter(goodPlanItem).slice(0, 40)) }));
+  note("Geladen: " + d.plans.length + " Pläne, " + d.exercises.length + " Übungen, " + S.foods.length + " Lebensmittel, " + S.mealplans.length + (S.mealplans.length === 1 ? " Essensplan." : " Essenspläne."), true);
 }
+function goodPlanItem(i) {
+  const n = (v) => typeof v === "number" && Number.isFinite(v) && v >= 0;
+  if (!i || typeof i !== "object" || typeof i.id !== "number" || typeof i.name !== "string" || !i.name || !/^\d{1,2}:\d{2}$/.test(String(i.time))) return false;
+  if (i.kind === "text") return true;
+  return (i.kind === "food" || i.kind === "recipe") && n(i.kcal) && n(i.protein) && n(i.carbs) && n(i.fat);
+}
+function goodMealPlan(p) { return p && typeof p === "object" && typeof p.id === "number" && typeof p.name === "string" && Array.isArray(p.days) && p.days.length === 7 && p.days.every(Array.isArray); }
 function goodFood(f) {
   const n = (v) => typeof v === "number" && Number.isFinite(v) && v >= 0;
   return f && typeof f === "object" && typeof f.id === "number" && typeof f.name === "string" && f.name && n(f.kcal) && n(f.protein) && n(f.carbs) && n(f.fat);
@@ -190,7 +200,7 @@ function fileName(r) { const d = new Date(r.started_at); const p = (n) => String
 async function shareText(text, name) {
   try {
     const file = new File([text], name, { type: "application/json" });
-    if (navigator.canShare && navigator.canShare({ files: [file] })) { await navigator.share({ files: [file], title: "Fitplat" }); note("Geteilt.", true); return true; }
+    if (navigator.canShare && navigator.canShare({ files: [file] })) { await navigator.share({ files: [file] }); note("Geteilt.", true); return true; }
   } catch (e) { if (e && e.name === "AbortError") { note("Abgebrochen.", false); return false; } }
   try { if (navigator.share) { await navigator.share({ title: "Fitplat", text }); note("Geteilt.", true); return true; } } catch (e) { if (e && e.name === "AbortError") { note("Abgebrochen.", false); return false; } }
   try { const a = document.createElement("a"); a.href = URL.createObjectURL(new Blob([text], { type: "application/json" })); a.download = name; document.body.appendChild(a); a.click(); a.remove(); note("Datei angeboten (siehe Downloads).", true); return true; } catch (e) {}
@@ -361,6 +371,42 @@ function renderDrinks() {
   app.append(send);
   app.append(msg());
 }
+const PLAN_MEAL = (time) => { const p = String(time).split(":"), m = (+p[0] || 0) * 60 + (+p[1] || 0); return m < 630 ? "breakfast" : m < 870 ? "lunch" : m < 1020 ? "snack" : "dinner"; };
+const planDay = () => (new Date().getDay() + 6) % 7;
+const planKey = (plan, it) => plan.id + ":" + it.id + ":" + todayKey();
+async function togglePlan(plan, it) {
+  const key = planKey(plan, it);
+  for (const k of Object.keys(S.ticks)) if (!k.endsWith(":" + todayKey())) delete S.ticks[k];
+  const meal = S.meals.find((m) => m.pk === key);
+  if (meal) {
+    if (meal.sent) { note("Schon an fitplat gesendet. Bitte am PC im Tagebuch löschen.", false); return render(); }
+    S.meals = S.meals.filter((m) => m !== meal); note(it.name + " zurückgenommen.", true); return commit();
+  }
+  if (it.kind === "text") { if (S.ticks[key]) delete S.ticks[key]; else S.ticks[key] = 1; return commit(); }
+  const item = { id: uid(), at: new Date().toISOString(), meal: PLAN_MEAL(it.time), name: it.kind === "recipe" && it.amount ? it.name + " (" + it.amount + ")" : it.name, kcal: r1(it.kcal), protein: r1(it.protein), carbs: r1(it.carbs), fat: r1(it.fat), pk: key, sent: false };
+  if (it.kind === "food" && it.grams > 0) item.grams = it.grams;
+  S.meals.push(item); note(mealText(item) + " abgehakt.", true); await commit();
+}
+function planCard() {
+  if (!S.mealplans.length) return null;
+  const plan = S.mealplans.find((p) => p.id === S.cfg.planId) || S.mealplans[0];
+  const items = plan.days[planDay()].slice().sort((a, b) => a.time.padStart(5, "0").localeCompare(b.time.padStart(5, "0")));
+  const card = h("div", { class: "card" }, h("h2", null, "Heute geplant"));
+  if (S.mealplans.length > 1) card.append(h("div", { class: "chips" }, S.mealplans.map((p) => h("button", { class: p.id === plan.id ? "on" : "", onclick: async () => { S.cfg.planId = p.id; await commit(); } }, p.name))));
+  else card.append(h("div", { class: "muted" }, "Plan: " + plan.name));
+  if (!items.length) { card.append(h("div", { class: "muted" }, "Für heute steht nichts im Plan.")); return card; }
+  let done = 0, kcalDone = 0, kcalAll = 0;
+  const rows = items.map((it) => {
+    const key = planKey(plan, it), meal = S.meals.find((m) => m.pk === key), ticked = !!meal || (it.kind === "text" && !!S.ticks[key]);
+    if (ticked) done++;
+    if (it.kind !== "text") { kcalAll += it.kcal; if (ticked) kcalDone += it.kcal; }
+    const info = it.kind === "text" ? "" : nf.format(r1(it.kcal)) + " kcal · Eiweiß " + nf.format(r1(it.protein)) + " g";
+    return h("button", { class: "pick" + (ticked ? " on" : ""), onclick: () => togglePlan(plan, it) },
+      (ticked ? "✓ " : "○ ") + it.time + "  " + it.name + (it.amount ? " · " + it.amount : ""), info ? h("div", { class: "muted" }, info) : null);
+  });
+  card.append(h("div", { class: "muted" }, done + " von " + items.length + " abgehakt" + (kcalAll ? " · " + nf.format(r1(kcalDone)) + " von " + nf.format(r1(kcalAll)) + " kcal" : "")), ...rows);
+  return card;
+}
 function renderEat() {
   if (!eatMeal) eatMeal = mealNow();
   const today = mealsOf(todayKey());
@@ -368,6 +414,7 @@ function renderEat() {
   const kcal = full.reduce((a, m) => a + m.kcal, 0), protein = full.reduce((a, m) => a + m.protein, 0);
   app.append(h("div", { class: "card" }, h("h2", null, "Heute gegessen: " + nf.format(r1(kcal)) + " kcal"),
     h("div", { class: "muted" }, today.length ? "Eiweiß " + nf.format(r1(protein)) + " g · " + today.length + (today.length === 1 ? " Eintrag" : " Einträge") + (notes ? " (" + notes + (notes === 1 ? " Notiz" : " Notizen") + " ohne Werte, zählen noch nicht)" : "") : "Noch nichts eingetragen.")));
+  const planned = planCard(); if (planned) app.append(planned);
   const add = h("div", { class: "card" }, h("h2", null, "Was hast du gegessen?"));
   add.append(h("div", { class: "chips" }, MEALS.map((m) => h("button", { class: m[0] === eatMeal ? "on" : "", onclick: () => { eatMeal = m[0]; render(); } }, m[1]))));
   if (eatFood) {
@@ -455,7 +502,7 @@ function renderSettings() {
   app.append(card);
   const eat = h("div", { class: "card" }, h("h2", null, "Essen"));
   eat.append(opt("Essen eintragen (Reiter „Essen“)", S.cfg.meals, false, async (e) => { S.cfg.meals = e.target.checked; if (!S.cfg.meals && tab === "eat") tab = "set"; await commit(); }));
-  eat.append(h("div", { class: "muted" }, "Lebensmittel: " + S.foods.length + " geladen (kommen mit der Plan-Datei aus fitplat)."));
+  eat.append(h("div", { class: "muted" }, "Lebensmittel: " + S.foods.length + " und Essenspläne: " + S.mealplans.length + " geladen (kommen mit der Plan-Datei aus fitplat)."));
   app.append(eat);
   app.append(h("div", { class: "card" }, h("h2", null, "Bald"), h("p", { class: "muted" }, "Einkaufsliste und Timer für Essen und Trinken kommen in den nächsten Schritten. Sie bekommen hier ebenfalls einen Schalter.")));
   app.append(h("p", { class: "muted" }, "App: " + APP_STAND));
