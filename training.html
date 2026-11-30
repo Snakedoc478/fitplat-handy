@@ -72,10 +72,10 @@ const SUGAR_QUICK = [0, 0.5, 1, 2, 3];
 const WITH_ADD = ["coffee", "tea"];
 /* Schnellwahl für Kaffee: Gesamtmenge und Milchanteil sind Richtwerte, änderbar. */
 const COFFEE_PRESETS = [["Espresso", 40, 0], ["Cappuccino", 180, 100], ["Latte macchiato", 300, 200], ["Milchkaffee", 250, 125]];
-const APP_STAND = "Stand 29.11.2026 d: Strichcode scannen";
+const APP_STAND = "Stand 29.11.2026 f: Einkauf scannen";
 const FATS = [["3.5", "3,5 %"], ["1.5", "1,5 %"]];
 const kindName = (k) => { const f = KINDS.find((x) => x[0] === k); return f ? f[1] : k; };
-let S = { rev: 0, plans: [], exercises: [], last: {}, imported_at: null, active: null, outbox: [], drinks: [], foods: [], myfoods: [], meals: [], mealplans: [], ticks: {}, cfg: { drinks: true, meals: true, kinds: {}, fat: "3.5" } };
+let S = { rev: 0, plans: [], exercises: [], last: {}, imported_at: null, active: null, outbox: [], drinks: [], foods: [], myfoods: [], meals: [], mealplans: [], ticks: {}, basket: [], shopknown: {}, cfg: { drinks: true, meals: true, shop: true, lookup: true, kinds: {}, fat: "3.5" } };
 let openSet = null, draft = {}, message = "", good = "", restEnd = 0, restTimer = null, wake = null, picking = false, query = "";
 let tab = "train", drinkKind = null, drinkMl = 250, drinkMilk = 0, drinkSugar = 0;
 let eatMeal = null, eatFood = null, eatGrams = 100, eatFree = false, eatDraft = { name: "", kcal: "", protein: "", carbs: "", fat: "" };
@@ -115,6 +115,8 @@ function fixCfg() {
   if (!S.cfg || typeof S.cfg !== "object") S.cfg = {};
   if (typeof S.cfg.drinks !== "boolean") S.cfg.drinks = true;
   if (typeof S.cfg.meals !== "boolean") S.cfg.meals = true;
+  if (typeof S.cfg.shop !== "boolean") S.cfg.shop = true;
+  if (typeof S.cfg.lookup !== "boolean") S.cfg.lookup = true;
   if (!S.cfg.kinds || typeof S.cfg.kinds !== "object") S.cfg.kinds = {};
   for (const k of KINDS) if (typeof S.cfg.kinds[k[0]] !== "boolean") S.cfg.kinds[k[0]] = true;
   if (!Array.isArray(S.drinks)) S.drinks = [];
@@ -122,6 +124,9 @@ function fixCfg() {
   if (!Array.isArray(S.myfoods)) S.myfoods = [];
   S.myfoods = S.myfoods.filter((f) => f && typeof f === "object" && typeof f.id === "string" && typeof f.name === "string" && typeof f.barcode === "string");
   if (!Array.isArray(S.meals)) S.meals = [];
+  if (!Array.isArray(S.basket)) S.basket = [];
+  S.basket = S.basket.filter((b) => b && typeof b === "object" && typeof b.id === "string" && typeof b.name === "string" && Number.isInteger(b.count) && b.count > 0);
+  if (!S.shopknown || typeof S.shopknown !== "object" || Array.isArray(S.shopknown)) S.shopknown = {};
   if (!Array.isArray(S.mealplans)) S.mealplans = [];
   if (!S.ticks || typeof S.ticks !== "object" || Array.isArray(S.ticks)) S.ticks = {};
   if (S.cfg.fat !== "3.5" && S.cfg.fat !== "1.5") S.cfg.fat = "3.5";
@@ -409,7 +414,7 @@ const EAN = (() => {
 /* EAN-END */
 
 /* ---------- Strichcode scannen ---------- */
-let scanOn = false, cam = null, eatNew = null, detector = null;
+let scanOn = false, scanMode = "eat", cam = null, eatNew = null, detector = null, shopForm = null, shopLast = { code: "", t: 0 }, audio = null;
 try { if ("BarcodeDetector" in window) detector = new BarcodeDetector({ formats: ["ean_13", "ean_8", "upc_a"] }); } catch (e) { detector = null; }
 const digitsOf = (c) => String(c).replace(/\D/g, "");
 const sameCode = (a, b) => { const x = digitsOf(a).replace(/^0+/, ""), y = digitsOf(b).replace(/^0+/, ""); return x !== "" && x === y; };
@@ -430,10 +435,11 @@ function stopCam() {
 function leaveScan() { stopCam(); scanOn = false; }
 function scanStatus(text) { const el = document.getElementById("scanstatus"); if (el) el.textContent = text; }
 function gotCode(code) {
+  if (scanMode === "shop") return shopCode(code);
   leaveScan();
   const f = foodByCode(code);
   if (f) { pickFood(f); note("Gefunden: " + f.name, true); }
-  else { eatNew = { barcode: code, name: "", brand: "", kcal: "", protein: "", carbs: "", fat: "", sugar: "", salt: "", serving: "" }; note("", true); }
+  else { eatNew = { barcode: code, name: "", brand: "", kcal: "", protein: "", carbs: "", fat: "", sugar: "", salt: "", serving: "", lookup: S.cfg.lookup ? "Ich suche den Strichcode bei Open Food Facts …" : "" }; note("", true); if (S.cfg.lookup) fillFromOff(eatNew, () => eatNew, render); }
   render();
 }
 function submitCode(raw) {
@@ -465,6 +471,7 @@ function scanLoop(c) {
   let n = 0;
   const step = async () => {
     if (cam !== c || !c.alive) return;
+    if (c.paused) { c.timer = setTimeout(step, 250); return; }
     const video = document.getElementById("scanvideo");
     let code = null;
     try {
@@ -475,7 +482,7 @@ function scanLoop(c) {
     } catch (e) {}
     n++;
     if (cam !== c || !c.alive) return;
-    if (code) return submitCode(code);
+    if (code) { if (scanMode === "shop") { submitCode(code); c.timer = setTimeout(step, 300); return; } return submitCode(code); }
     c.timer = setTimeout(step, 100);
   };
   step();
@@ -485,7 +492,7 @@ async function openCamera() {
   const video = document.getElementById("scanvideo");
   if (!video) return;
   if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) return scanStatus("Die Kamera ist hier nicht verfügbar. Mache ein Foto oder tippe die Nummer ein.");
-  const c = { alive: true, stream: null, timer: null };
+  const c = { alive: true, stream: null, timer: null, paused: scanMode === "shop" && !!shopForm };
   cam = c;
   try {
     const stream = await navigator.mediaDevices.getUserMedia({ audio: false, video: { facingMode: { ideal: "environment" }, width: { ideal: 1920 }, height: { ideal: 1080 } } });
@@ -523,22 +530,28 @@ function renderScan() {
 function renderNewFood() {
   const d = eatNew;
   const card = h("div", { class: "card" }, h("h2", null, "Neues Lebensmittel"),
-    h("div", { class: "muted" }, "Der Strichcode " + d.barcode + " ist noch nicht in der Liste. Trage die Werte von der Packung ein, immer je 100 g."));
+    d.lookup ? h("div", { class: "muted", style: "color:var(--acc)" }, d.lookup) : null,
+    h("div", { class: "muted" }, "Der Strichcode " + d.barcode + " ist noch nicht in der Liste. Der Name genügt. Die Werte je 100 g sind freiwillig; ohne Zahlen wird nur notiert und du ergänzt sie später am PC."));
   const field = (key, ph, numeric) => {
     const el = h("input", { type: "text", placeholder: ph, "aria-label": ph, value: d[key], maxlength: numeric ? "8" : "80" });
     if (numeric) el.setAttribute("inputmode", "decimal");
     el.addEventListener("input", () => { d[key] = el.value; });
     return el;
   };
-  const rows = [["name", "Name, z. B. Skyr Natur", false], ["brand", "Marke, freiwillig", false], ["kcal", "Kalorien (kcal) je 100 g", true], ["protein", "Eiweiß (g) je 100 g", true],
-    ["carbs", "Kohlenhydrate (g) je 100 g", true], ["fat", "Fett (g) je 100 g", true], ["sugar", "davon Zucker (g), freiwillig", true], ["salt", "Salz (g), freiwillig", true], ["serving", "Portion in g, freiwillig", true]];
+  const rows = [["name", "Name, z. B. Skyr Natur", false], ["brand", "Marke, freiwillig", false], ["kcal", "Kalorien (kcal) je 100 g, freiwillig", true], ["protein", "Eiweiß (g) je 100 g, freiwillig", true],
+    ["carbs", "Kohlenhydrate (g) je 100 g, freiwillig", true], ["fat", "Fett (g) je 100 g, freiwillig", true], ["sugar", "davon Zucker (g), freiwillig", true], ["salt", "Salz (g), freiwillig", true], ["serving", "Portion in g, freiwillig", true]];
   for (const r of rows) card.append(h("div", { class: "gap" }), field(r[0], r[1], r[2]));
   card.append(h("div", { class: "gap" }), h("button", { class: "primary", onclick: async () => {
     const name = d.name.trim().replace(/\s+/g, " "), brand = d.brand.trim().replace(/\s+/g, " ");
-    const req = ["kcal", "protein", "carbs", "fat"].map((k) => pn(d[k]));
     const opt = (k) => { const raw = d[k].trim(); return raw ? pn(raw) : undefined; };
     if (!name) { note("Bitte einen Namen eingeben.", false); return render(); }
-    if (req.some((v) => v === null || v < 0) || req[0] > 1000 || req[1] > 100 || req[2] > 100 || req[3] > 100) { note("Bitte gültige Zahlen je 100 g eingeben (Kalorien bis 1000, Gramm bis 100).", false); return render(); }
+    const label = brand ? name + " (" + brand + ")" : name;
+    if (["kcal", "protein", "carbs", "fat"].every((k) => !d[k].trim())) {
+      S.meals.push({ id: uid(), at: new Date().toISOString(), meal: eatMeal || mealNow(), name: label.slice(0, 120), open: true, barcode: d.barcode, kcal: 0, protein: 0, carbs: 0, fat: 0, sent: false });
+      pruneMeals(); eatNew = null; note(label + " notiert, Werte fehlen noch.", true); await commit(); return;
+    }
+    const req = [opt("kcal"), opt("protein") === undefined ? 0 : opt("protein"), opt("carbs") === undefined ? 0 : opt("carbs"), opt("fat") === undefined ? 0 : opt("fat")];
+    if (req.some((v) => v === null || v === undefined || v < 0) || req[0] > 1000 || req[1] > 100 || req[2] > 100 || req[3] > 100) { note("Bitte gültige Zahlen je 100 g eingeben. Ohne Kalorien geht es nicht (bis 1000, Gramm bis 100); sind alle Zahlen leer, wird nur notiert.", false); return render(); }
     const sugar = opt("sugar"), salt = opt("salt"), serving = opt("serving");
     if ([sugar, salt, serving].some((v) => v === null || (v !== undefined && v < 0)) || (serving !== undefined && (serving < 1 || serving > 5000))) { note("Zucker, Salz und Portion müssen Zahlen sein (Portion 1 bis 5000 g).", false); return render(); }
     const f = { id: "n-" + uid(), mine: true, barcode: d.barcode, pname: name, brand, name: brand ? name + " (" + brand + ")" : name, kcal: r1(req[0]), protein: r1(req[1]), carbs: r1(req[2]), fat: r1(req[3]) };
@@ -549,6 +562,185 @@ function renderNewFood() {
     note(f.name + " gespeichert. Jetzt die Menge wählen.", true); await commit(); } }, "Speichern und eintragen"));
   card.append(h("div", { class: "gap" }), h("button", { class: "bad", onclick: () => { eatNew = null; note("", true); render(); } }, "Abbrechen"));
   return card;
+}
+
+/* ---------- Werte per Strichcode bei Open Food Facts suchen ---------- */
+async function lookupOff(code) {
+  if (!S.cfg.lookup) return null;
+  const ctl = typeof AbortController === "function" ? new AbortController() : null;
+  const timer = setTimeout(() => { if (ctl) ctl.abort(); }, 7000);
+  try {
+    const url = "https://world.openfoodfacts.org/api/v2/product/" + encodeURIComponent(code) + ".json?fields=product_name,product_name_de,brands,nutriments,serving_quantity";
+    const r = await fetch(url, ctl ? { signal: ctl.signal } : undefined);
+    if (!r.ok) return null;
+    const j = await r.json();
+    if (!j || j.status !== 1 || !j.product) return null;
+    const p = j.product, n = p.nutriments || {};
+    const g = (k) => { const v = n[k] === undefined || n[k] === "" ? NaN : Number(n[k]); return Number.isFinite(v) ? v : null; };
+    let kcal = g("energy-kcal_100g");
+    if (kcal === null) { const kj = g("energy-kj_100g") !== null ? g("energy-kj_100g") : g("energy_100g"); if (kj !== null) kcal = kj / 4.184; }
+    const out = { name: String(p.product_name_de || p.product_name || "").trim().slice(0, 80), brand: String(p.brands || "").split(",")[0].trim().slice(0, 80),
+      kcal: kcal, protein: g("proteins_100g"), carbs: g("carbohydrates_100g"), fat: g("fat_100g"), sugar: g("sugars_100g"), salt: g("salt_100g") };
+    const sv = Number(p.serving_quantity); if (Number.isFinite(sv) && sv >= 1 && sv <= 5000) out.serving = Math.round(sv);
+    const okv = (v, max) => v !== null && v >= 0 && v <= max;
+    const good = okv(out.kcal, 1000) && okv(out.protein, 100) && okv(out.carbs, 100) && okv(out.fat, 100) && out.protein + out.carbs + out.fat <= 100.5;
+    if (!good) { out.kcal = out.protein = out.carbs = out.fat = null; }
+    if (out.sugar !== null && !(okv(out.sugar, 100) && out.sugar <= out.carbs + 0.5)) out.sugar = null;
+    if (out.salt !== null && !okv(out.salt, 100)) out.salt = null;
+    return out.name || good ? out : null;
+  } catch (e) { return null; }
+  finally { clearTimeout(timer); }
+}
+/* Trägt Funde in die leeren Felder ein; get() liefert das Formular, falls es noch offen ist. */
+async function fillFromOff(d, get, redraw) {
+  const code = d.barcode, found = await lookupOff(code);
+  const cur = get();
+  if (!cur || cur !== d) return;
+  if (!found) { d.lookup = S.cfg.lookup ? "Bei Open Food Facts nichts gefunden. Der Name genügt." : ""; return redraw(); }
+  const put = (k, v) => { if (v === null || v === undefined || v === "") return; if (!String(d[k]).trim()) d[k] = typeof v === "number" ? String(Math.round(v * 100) / 100).replace(".", ",") : v; };
+  put("name", found.name); put("brand", found.brand); put("kcal", found.kcal); put("protein", found.protein); put("carbs", found.carbs); put("fat", found.fat); put("sugar", found.sugar); put("salt", found.salt); put("serving", found.serving);
+  d.lookup = found.kcal !== null ? "Name und Werte von Open Food Facts übernommen. Bitte kurz mit der Packung vergleichen." : "Name von Open Food Facts übernommen, Werte fehlen dort.";
+  redraw();
+}
+
+/* ---------- Einkauf scannen ---------- */
+function beep() {
+  try {
+    const AC = window.AudioContext || window.webkitAudioContext; if (!AC) return;
+    if (!audio) audio = new AC();
+    if (audio.state === "suspended") audio.resume();
+    const o = audio.createOscillator(), gn = audio.createGain();
+    o.frequency.value = 880; gn.gain.value = 0.08; o.connect(gn); gn.connect(audio.destination); o.start(); o.stop(audio.currentTime + 0.12);
+  } catch (e) {}
+  try { if (navigator.vibrate) navigator.vibrate(40); } catch (e) {}
+}
+const shopOpen = () => S.basket.filter((b) => !b.sent);
+function shopName(code) {
+  const f = foodByCode(code);
+  if (f) return f.name;
+  const key = digitsOf(code).replace(/^0+/, "");
+  return S.shopknown[key] || "";
+}
+function shopRedraw() { if (scanOn && scanMode === "shop") drawShop(); else render(); }
+async function shopSave() { await save(); shopRedraw(); }
+function shopCode(code) {
+  const now = Date.now();
+  if (shopLast.code === code && now - shopLast.t < 2500) { shopLast.t = now; return; }
+  shopLast = { code, t: now };
+  const have = S.basket.find((b) => !b.sent && sameCode(b.barcode, code));
+  if (have) { have.count = Math.min(99, have.count + 1); beep(); scanStatus("✓ " + have.name + ": jetzt " + have.count + " ×"); shopSave(); return; }
+  const name = shopName(code);
+  if (name) { S.basket.push({ id: uid(), at: new Date().toISOString(), barcode: code, name: name, count: 1, sent: false }); beep(); scanStatus("✓ " + name); shopSave(); return; }
+  beep();
+  shopForm = { barcode: code, name: "", brand: "", kcal: "", protein: "", carbs: "", fat: "", sugar: "", salt: "", serving: "", lookup: S.cfg.lookup ? "Ich suche den Strichcode bei Open Food Facts …" : "" };
+  if (cam) cam.paused = true;
+  drawShop();
+  if (S.cfg.lookup) fillFromOff(shopForm, () => shopForm, drawShop);
+}
+function shopFormDone() { shopForm = null; if (cam) cam.paused = false; shopLast.t = Date.now(); drawShop(); }
+function shopSaveNew() {
+  const d = shopForm, name = d.name.trim().replace(/\s+/g, " "), brand = d.brand.trim().replace(/\s+/g, " ");
+  if (!name) { d.error = "Bitte einen kurzen Namen eintippen, z. B. Harzer Käse mit Edelschimmel."; return drawShop(); }
+  const label = (brand && !name.toLowerCase().includes(brand.toLowerCase()) ? name + " (" + brand + ")" : name).slice(0, 120);
+  const item = { id: uid(), at: new Date().toISOString(), barcode: d.barcode, name: label, count: 1, sent: false };
+  const opt = (k) => { const raw = String(d[k]).trim(); return raw ? pn(raw) : undefined; };
+  const vals = ["kcal", "protein", "carbs", "fat"].map(opt);
+  const anyVal = vals.some((v) => v !== undefined);
+  if (anyVal) {
+    const v = [vals[0], vals[1] === undefined ? 0 : vals[1], vals[2] === undefined ? 0 : vals[2], vals[3] === undefined ? 0 : vals[3]];
+    if (v.some((x) => x === null || x === undefined || x < 0) || v[0] > 1000 || v[1] > 100 || v[2] > 100 || v[3] > 100 || v[1] + v[2] + v[3] > 100.5) { d.error = "Die Werte stimmen nicht (je 100 g, Kalorien bis 1000). Ohne Kalorien keine Werte eintragen: Dann wird nur der Name notiert."; return drawShop(); }
+    const sugar = opt("sugar"), salt = opt("salt"), serving = opt("serving");
+    if ([sugar, salt, serving].some((x) => x === null || (x !== undefined && x < 0)) || (serving !== undefined && (serving < 1 || serving > 5000))) { d.error = "Zucker, Salz und Portion müssen Zahlen sein (Portion 1 bis 5000 g)."; return drawShop(); }
+    const nf2 = { barcode: d.barcode, name: name, brand: brand, kcal: r1(v[0]), protein: r1(v[1]), carbs: r1(v[2]), fat: r1(v[3]) };
+    if (sugar !== undefined) nf2.sugar = r1(sugar);
+    if (salt !== undefined) nf2.salt = Math.round(salt * 100) / 100;
+    if (serving !== undefined) nf2.serving = Math.round(serving);
+    item.new_food = nf2;
+    S.myfoods.push({ id: "n-" + uid(), mine: true, barcode: d.barcode, pname: name, brand: brand, name: label, kcal: nf2.kcal, protein: nf2.protein, carbs: nf2.carbs, fat: nf2.fat, ...(nf2.sugar !== undefined ? { sugar: nf2.sugar } : {}), ...(nf2.salt !== undefined ? { salt: nf2.salt } : {}), ...(nf2.serving !== undefined ? { serving: nf2.serving } : {}) });
+  } else { S.shopknown[digitsOf(d.barcode).replace(/^0+/, "")] = label; }
+  S.basket.push(item);
+  shopForm = null; if (cam) cam.paused = false; shopLast.t = Date.now();
+  scanStatus("✓ " + label);
+  shopSave();
+}
+function basketNode() {
+  const box = h("div", null);
+  const rows = S.basket.slice().reverse();
+  if (!rows.length) { box.append(h("div", { class: "muted" }, "Noch nichts im Korb.")); return box; }
+  for (const b of rows) {
+    const line = h("div", { class: "line" }, h("span", null, b.count + " × " + b.name + (b.sent ? "  ✓" : "")));
+    if (!b.sent) {
+      const bt = (label, fn, cls) => h("button", { class: "small" + (cls ? " " + cls : ""), "aria-label": label, onclick: fn }, label);
+      line.append(h("span", { style: "display:flex;gap:6px" },
+        bt("−", () => { b.count = Math.max(1, b.count - 1); shopSave(); }),
+        bt("+", () => { b.count = Math.min(99, b.count + 1); shopSave(); }),
+        bt("✕", () => { S.basket = S.basket.filter((x) => x.id !== b.id); shopSave(); }, "bad")));
+    }
+    box.append(line);
+  }
+  return box;
+}
+function drawShop() {
+  const f = document.getElementById("shopform"), l = document.getElementById("shoplist");
+  if (l) { l.replaceChildren(h("h2", null, "Im Korb (" + shopOpen().reduce((a, b) => a + b.count, 0) + ")"), basketNode()); }
+  if (!f) return;
+  f.replaceChildren();
+  const d = shopForm;
+  if (!d) return;
+  f.append(h("h2", null, "Neuer Strichcode"), h("div", { class: "muted" }, d.barcode));
+  if (d.lookup) f.append(h("div", { class: "muted", style: "color:var(--acc)" }, d.lookup));
+  const field = (key, ph, numeric) => { const el = h("input", { type: "text", placeholder: ph, "aria-label": ph, value: d[key], maxlength: numeric ? "8" : "80" }); if (numeric) el.setAttribute("inputmode", "decimal"); el.addEventListener("input", () => { d[key] = el.value; }); return el; };
+  f.append(h("div", { class: "gap" }), field("name", "Kurzer Name, z. B. Harzer Käse mit Edelschimmel", false));
+  f.append(h("div", { class: "muted" }, "Werte je 100 g sind freiwillig (ohne Zahlen wird nur der Name notiert):"));
+  for (const r of [["brand", "Marke, freiwillig", false], ["kcal", "Kalorien (kcal)", true], ["protein", "Eiweiß (g)", true], ["carbs", "Kohlenhydrate (g)", true], ["fat", "Fett (g)", true]]) f.append(h("div", { class: "gap" }), field(r[0], r[1], r[2]));
+  if (d.error) f.append(h("div", { class: "msg", role: "alert" }, d.error));
+  f.append(h("div", { class: "gap" }), h("button", { class: "primary", onclick: shopSaveNew }, "In den Korb"), h("div", { class: "gap" }), h("button", { class: "bad", onclick: shopFormDone }, "Überspringen"));
+}
+function renderShopScan() {
+  const c = h("div", { class: "card" }, h("h2", null, "Einkauf scannen"));
+  const video = h("video", { id: "scanvideo", playsinline: true, muted: true, autoplay: true });
+  video.muted = true;
+  video.style.cssText = "width:100%;border-radius:12px;background:#000;max-height:34vh;object-fit:cover";
+  c.append(video, h("div", { class: "muted", id: "scanstatus" }, "Halte einen Strichcode nach dem anderen ruhig in die Mitte. Die Kamera bleibt an."));
+  c.append(h("div", { class: "gap" }));
+  const num = h("input", { type: "text", inputmode: "numeric", placeholder: "Oder Nummer unter dem Strichcode", "aria-label": "Nummer des Strichcodes", maxlength: "20", id: "scannum" });
+  c.append(num, h("div", { class: "gap" }), h("button", { onclick: () => { submitCode(num.value); num.value = ""; } }, "Nummer prüfen"));
+  c.append(h("div", { class: "gap" }), h("button", { class: "primary", onclick: () => { leaveScan(); shopForm = null; render(); } }, "Fertig"));
+  const wrap = h("div", null, c, h("div", { class: "card", id: "shopform" }), h("div", { class: "card", id: "shoplist" }));
+  setTimeout(drawShop, 0);
+  return wrap;
+}
+function einkaufFile(list) {
+  return { format: "fitplat-einkauf-v1", exported_at: new Date().toISOString(), items: list.map((b) => {
+    const o = { id: b.id, at: b.at, barcode: b.barcode, name: b.name, count: b.count };
+    if (b.new_food) o.new_food = b.new_food;
+    return o;
+  }) };
+}
+async function sendBasket(list) {
+  if (!list.length) return note("Es gibt nichts zu senden.", false);
+  const d = new Date();
+  const name = "fitplat-einkauf-" + dayOf(d) + "_" + p2(d.getHours()) + p2(d.getMinutes()) + ".json";
+  const ok = await shareText(JSON.stringify(einkaufFile(list), null, 2), name);
+  if (ok) { const ids = new Set(list.map((x) => x.id)); for (const x of S.basket) if (ids.has(x.id)) x.sent = true; }
+}
+function pruneBasket() {
+  const limit = Date.now() - 30 * 86400000;
+  S.basket = S.basket.filter((b) => !b.sent || new Date(b.at).getTime() >= limit);
+}
+function renderShop() {
+  if (scanOn && scanMode === "shop") { app.append(renderShopScan()); setTimeout(openCamera, 0); return; }
+  pruneBasket();
+  const top = h("div", { class: "card" }, h("h2", null, "Einkauf"), h("p", { class: "muted" }, "Scanne beim Auspacken jeden Artikel. Bekannte Artikel kommen sofort in den Korb, bei neuen tippst du kurz den Namen ein. Danach sendest du den Korb an fitplat, dort landet er im Vorrat."));
+  top.append(h("button", { class: "primary", onclick: () => { scanOn = true; scanMode = "shop"; shopForm = null; shopLast = { code: "", t: 0 }; note("", true); beep(); render(); } }, "Einkauf scannen"));
+  app.append(top);
+  const open = shopOpen();
+  const bk = h("div", { class: "card" }, h("h2", null, "Im Korb (" + open.reduce((a, b) => a + b.count, 0) + ")"), basketNode());
+  app.append(bk);
+  const send = h("div", { class: "card" }, h("h2", null, open.length ? open.length + (open.length === 1 ? " Artikel" : " Artikel") + " noch nicht in fitplat" : "Alles gesendet"),
+    h("p", { class: "muted" }, "Mit „Senden“ legst du eine Datei ab, am besten in den Eingangsordner. fitplat liest sie am Computer ein."));
+  send.append(h("button", { class: "primary", onclick: async () => { await sendBasket(open); await commit(); } }, "Einkauf senden / sichern"));
+  app.append(send, msg());
 }
 
 function findFoods(text, max) {
@@ -562,7 +754,7 @@ function findFoods(text, max) {
 }
 function mealFile(list) {
   return { format: "fitplat-essen-v1", exported_at: new Date().toISOString(), meals: list.map((m) => {
-    if (m.open) return { id: m.id, at: m.at, meal: m.meal, name: m.name, open: true };
+    if (m.open) { const q = { id: m.id, at: m.at, meal: m.meal, name: m.name, open: true }; if (m.barcode) q.barcode = m.barcode; return q; }
     const o = { id: m.id, at: m.at, meal: m.meal, name: m.name, kcal: m.kcal, protein: m.protein, carbs: m.carbs, fat: m.fat };
     if (m.grams) o.grams = m.grams;
     if (m.barcode) o.barcode = m.barcode;
@@ -600,17 +792,19 @@ function renderNav() {
   const items = [["train", "Training"]];
   if (S.cfg.drinks) items.push(["drink", "Trinken"]);
   if (S.cfg.meals) items.push(["eat", "Essen"]);
+  if (S.cfg.shop) items.push(["shop", "Einkauf"]);
   items.push(["set", "Einstellungen"]);
   if (!items.some((i) => i[0] === tab)) tab = "train";
   return h("div", { class: "nav" }, items.map((i) => h("button", { class: i[0] === tab ? "on" : "", onclick: () => { tab = i[0]; note("", true); render(); } }, i[1])));
 }
 function render() {
-  if ((scanOn || cam) && tab !== "eat") leaveScan();
+  if ((scanOn || cam) && tab !== (scanMode === "shop" ? "shop" : "eat")) leaveScan();
   app.replaceChildren();
   if (picking) return renderPicker();
   app.append(renderNav());
   if (tab === "drink" && S.cfg.drinks) { titleEl.textContent = "Trinken"; return renderDrinks(); }
   if (tab === "eat" && S.cfg.meals) { titleEl.textContent = "Essen"; return renderEat(); }
+  if (tab === "shop" && S.cfg.shop) { titleEl.textContent = "Einkauf"; return renderShop(); }
   if (tab === "set") { titleEl.textContent = "Einstellungen"; return renderSettings(); }
   if (S.active) { titleEl.textContent = S.active.title || "Training"; keepAwake(); return renderWorkout(); }
   restEl.textContent = ""; titleEl.textContent = "Fitplat Training";
@@ -713,7 +907,7 @@ function renderEat() {
   const kcal = full.reduce((a, m) => a + m.kcal, 0), protein = full.reduce((a, m) => a + m.protein, 0);
   app.append(h("div", { class: "card" }, h("h2", null, "Heute gegessen: " + nf.format(r1(kcal)) + " kcal"),
     h("div", { class: "muted" }, today.length ? "Eiweiß " + nf.format(r1(protein)) + " g · " + today.length + (today.length === 1 ? " Eintrag" : " Einträge") + (notes ? " (" + notes + (notes === 1 ? " Notiz" : " Notizen") + " ohne Werte, zählen noch nicht)" : "") : "Noch nichts eingetragen.")));
-  if (scanOn) { app.append(renderScan(), msg()); setTimeout(openCamera, 0); return; }
+  if (scanOn && scanMode === "eat") { app.append(renderScan(), msg()); setTimeout(openCamera, 0); return; }
   if (eatNew) { app.append(renderNewFood(), msg()); return; }
   const planned = planCard(); if (planned) app.append(planned);
   const add = h("div", { class: "card" }, h("h2", null, "Was hast du gegessen?"));
@@ -739,7 +933,7 @@ function renderEat() {
     add.append(h("div", { class: "gap" }));
     add.append(h("button", { class: "small", onclick: () => { eatFood = null; render(); } }, "Anderes Lebensmittel"));
   } else {
-    add.append(h("button", { class: "primary", onclick: () => { scanOn = true; note("", true); render(); } }, "Strichcode scannen"), h("div", { class: "gap" }));
+    add.append(h("button", { class: "primary", onclick: () => { scanOn = true; scanMode = "eat"; note("", true); render(); } }, "Strichcode scannen"), h("div", { class: "gap" }));
     const recent = recentFoods();
     if (recent.length) {
       add.append(h("div", { class: "muted" }, "Zuletzt gegessen:"));
@@ -808,7 +1002,12 @@ function renderSettings() {
   eat.append(opt("Essen eintragen (Reiter „Essen“)", S.cfg.meals, false, async (e) => { S.cfg.meals = e.target.checked; if (!S.cfg.meals && tab === "eat") tab = "set"; await commit(); }));
   eat.append(h("div", { class: "muted" }, "Lebensmittel: " + S.foods.length + " und Essenspläne: " + S.mealplans.length + " geladen (kommen mit der Plan-Datei aus fitplat)."));
   app.append(eat);
-  app.append(h("div", { class: "card" }, h("h2", null, "Bald"), h("p", { class: "muted" }, "Einkaufsliste und Timer für Essen und Trinken kommen in den nächsten Schritten. Sie bekommen hier ebenfalls einen Schalter.")));
+  const shop = h("div", { class: "card" }, h("h2", null, "Einkauf"));
+  shop.append(opt("Einkauf scannen (Reiter „Einkauf“)", S.cfg.shop, false, async (e) => { S.cfg.shop = e.target.checked; if (!S.cfg.shop && tab === "shop") tab = "set"; await commit(); }));
+  shop.append(opt("Werte per Strichcode bei Open Food Facts suchen", S.cfg.lookup, false, async (e) => { S.cfg.lookup = e.target.checked; await commit(); }));
+  shop.append(h("div", { class: "muted" }, "Nur wenn ein Strichcode neu ist, wird seine Nummer an openfoodfacts.org geschickt und der Name samt Nährwerten zurückgeholt. Sonst bleibt die App ohne Netz. Ausgeschaltet musst du Namen und Werte selbst eintippen."));
+  app.append(shop);
+  app.append(h("div", { class: "card" }, h("h2", null, "Bald"), h("p", { class: "muted" }, "Die Einkaufsliste aus deinem Essensplan und Timer für Essen und Trinken kommen in den nächsten Schritten.")));
   app.append(h("p", { class: "muted" }, "App: " + APP_STAND));
 }
 function renderHome() {
