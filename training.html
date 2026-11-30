@@ -36,6 +36,8 @@ input,textarea{font:inherit;font-size:16px;width:100%;border:1px solid var(--lin
 .set{border-top:1px solid var(--line);padding:10px 0}
 .set:first-of-type{border-top:0}
 .line{display:flex;justify-content:space-between;gap:8px;align-items:center;min-height:44px}
+.pricerow{display:flex;align-items:center;justify-content:flex-end;gap:8px;margin:0 0 10px}
+.pricerow input.price{width:120px;min-height:44px;padding:8px;text-align:right}
 .done{color:var(--ok);font-weight:700}
 .step{display:grid;grid-template-columns:64px 1fr 64px;gap:8px;align-items:center;margin:8px 0}
 .step button{font-size:28px;padding:0}
@@ -73,10 +75,10 @@ const SUGAR_QUICK = [0, 0.5, 1, 2, 3];
 const WITH_ADD = ["coffee", "tea"];
 /* Schnellwahl für Kaffee: Gesamtmenge und Milchanteil sind Richtwerte, änderbar. */
 const COFFEE_PRESETS = [["Espresso", 40, 0], ["Cappuccino", 180, 100], ["Latte macchiato", 300, 200], ["Milchkaffee", 250, 125]];
-const APP_STAND = "Stand 30.11.2026 k: Einkaufsliste";
+const APP_STAND = "Stand 30.11.2026 l: Preise beim Einkauf";
 const FATS = [["3.5", "3,5 %"], ["1.5", "1,5 %"]];
 const kindName = (k) => { const f = KINDS.find((x) => x[0] === k); return f ? f[1] : k; };
-let S = { rev: 0, plans: [], exercises: [], last: {}, imported_at: null, active: null, outbox: [], drinks: [], foods: [], myfoods: [], meals: [], mealplans: [], ticks: {}, shopticks: {}, basket: [], shopknown: {}, cfg: { drinks: true, meals: true, shop: true, lookup: true, kinds: {}, fat: "3.5" } };
+let S = { rev: 0, plans: [], exercises: [], last: {}, imported_at: null, active: null, outbox: [], drinks: [], foods: [], myfoods: [], meals: [], mealplans: [], ticks: {}, shopticks: {}, shopprice: {}, basket: [], shopknown: {}, cfg: { drinks: true, meals: true, shop: true, lookup: true, kinds: {}, fat: "3.5" } };
 let openSet = null, draft = {}, message = "", good = "", restEnd = 0, restTimer = null, wake = null, picking = false, query = "";
 let tab = "train", drinkKind = null, drinkMl = 250, drinkMilk = 0, drinkSugar = 0;
 let eatMeal = null, eatFood = null, eatGrams = 100, eatFree = false, eatDraft = { name: "", kcal: "", protein: "", carbs: "", fat: "" };
@@ -127,10 +129,16 @@ function fixCfg() {
   if (!Array.isArray(S.meals)) S.meals = [];
   if (!Array.isArray(S.basket)) S.basket = [];
   S.basket = S.basket.filter((b) => b && typeof b === "object" && typeof b.id === "string" && typeof b.name === "string" && Number.isInteger(b.count) && b.count > 0);
+  for (const b of S.basket) if (!(typeof b.price === "number" && b.price > 0 && b.price <= 10000)) delete b.price;
   if (!S.shopknown || typeof S.shopknown !== "object" || Array.isArray(S.shopknown)) S.shopknown = {};
   if (!Array.isArray(S.mealplans)) S.mealplans = [];
   if (!S.ticks || typeof S.ticks !== "object" || Array.isArray(S.ticks)) S.ticks = {};
   if (!S.shopticks || typeof S.shopticks !== "object" || Array.isArray(S.shopticks)) S.shopticks = {};
+  if (!S.shopprice || typeof S.shopprice !== "object" || Array.isArray(S.shopprice)) S.shopprice = {};
+  for (const k of Object.keys(S.shopprice)) if (!(typeof S.shopprice[k] === "number" && S.shopprice[k] > 0 && S.shopprice[k] <= 10000)) delete S.shopprice[k];
+  if (typeof S.cfg.shopStore !== "string") S.cfg.shopStore = "";
+  if (!Array.isArray(S.cfg.stores)) S.cfg.stores = [];
+  S.cfg.stores = S.cfg.stores.filter((x) => typeof x === "string" && x).slice(0, 8);
   if (S.cfg.fat !== "3.5" && S.cfg.fat !== "1.5") S.cfg.fat = "3.5";
   const d = S.dbx && typeof S.dbx === "object" && !Array.isArray(S.dbx) ? S.dbx : {};
   const s = (v) => (typeof v === "string" ? v : "");
@@ -768,7 +776,7 @@ function shopCode(code) {
   const have = S.basket.find((b) => !b.sent && sameCode(b.barcode, code));
   if (have) { have.count = Math.min(99, have.count + 1); beep(); scanStatus("✓ " + have.name + ": jetzt " + have.count + " ×"); shopSave(); return; }
   const name = shopName(code);
-  if (name) { S.basket.push({ id: uid(), at: new Date().toISOString(), barcode: code, name: name, count: 1, sent: false }); beep(); scanStatus("✓ " + name); shopSave(); return; }
+  if (name) { const nb = { id: uid(), at: new Date().toISOString(), barcode: code, name: name, count: 1, sent: false }; const pr = priceFor(code); if (pr) nb.price = pr; S.basket.push(nb); beep(); scanStatus("✓ " + name + (pr ? " · " + euro(pr) : "")); shopSave(); return; }
   beep();
   shopForm = blankFood(code);
   if (cam) cam.paused = true;
@@ -781,6 +789,7 @@ function shopSaveNew() {
   if (res.error) { d.error = res.error; return drawShop(); }
   const label = foodLabel(res.name, res.brand);
   const item = { id: uid(), at: new Date().toISOString(), barcode: d.barcode, name: label, count: 1, sent: false };
+  const pr0 = priceFor(d.barcode); if (pr0) item.price = pr0;
   if (res.empty) { S.shopknown[digitsOf(d.barcode).replace(/^0+/, "")] = label; }
   else { item.new_food = res.nf; S.myfoods.push(foodFromNf(res.nf, label)); }
   S.basket.push(item);
@@ -788,13 +797,36 @@ function shopSaveNew() {
   scanStatus("✓ " + label);
   shopSave();
 }
+const euro = (v) => (Math.round(v * 100) / 100).toLocaleString("de-DE", { minimumFractionDigits: 2, maximumFractionDigits: 2 }) + " €";
+const codeKey = (code) => digitsOf(code || "").replace(/^0+/, "");
+function priceFor(code) { const p = S.shopprice[codeKey(code)]; return typeof p === "number" && p > 0 ? p : undefined; }
+function setPrice(b, text) {
+  const s = String(text || "").trim().replace(",", ".").replace(/\s*€$/, "");
+  if (!s) { delete b.price; return true; }
+  const v = Number(s);
+  if (!Number.isFinite(v) || v <= 0 || v > 10000) return false;
+  b.price = Math.round(v * 100) / 100;
+  if (codeKey(b.barcode)) S.shopprice[codeKey(b.barcode)] = b.price;
+  return true;
+}
+function addStore(name) {
+  const s = String(name || "").trim().slice(0, 40);
+  S.cfg.shopStore = s;
+  if (s) S.cfg.stores = [s, ...S.cfg.stores.filter((x) => x.toLowerCase() !== s.toLowerCase())].slice(0, 8);
+}
 function basketNode() {
   const box = h("div", null);
   const rows = S.basket.slice().reverse();
   if (!rows.length) { box.append(h("div", { class: "muted" }, "Noch nichts im Korb.")); return box; }
+  const open = rows.filter((b) => !b.sent), priced = open.filter((b) => b.price);
+  if (priced.length) box.append(h("div", { class: "muted" }, "Summe " + euro(priced.reduce((a, b) => a + b.price * b.count, 0)) + (priced.length < open.length ? " (" + (open.length - priced.length) + " ohne Preis)" : "") + (S.cfg.shopStore ? " · " + S.cfg.shopStore : "")));
   for (const b of rows) {
-    const line = h("div", { class: "line" }, h("span", null, b.count + " × " + b.name + (b.sent ? "  ✓" : "")));
+    const line = h("div", { class: "line" }, h("span", null, b.count + " × " + b.name + (b.sent ? "  ✓" : "") + (b.sent && b.price ? "  " + euro(b.price * b.count) : "")));
+    let pricerow = null;
     if (!b.sent) {
+      const price = h("input", { type: "text", inputmode: "decimal", class: "price", placeholder: "€ je Stück", "aria-label": "Preis je Stück für " + b.name, value: b.price ? String(b.price).replace(".", ",") : "" });
+      price.addEventListener("change", () => { if (setPrice(b, price.value)) shopSave(); else { note("Der Preis „" + price.value + "“ ist ungültig. Beispiel: 1,29", false); shopSave(); } });
+      pricerow = h("div", { class: "pricerow" }, h("span", { class: "muted" }, "Preis je Stück:"), price);
       const bt = (label, fn, cls) => h("button", { class: "small" + (cls ? " " + cls : ""), "aria-label": label, onclick: fn }, label);
       line.append(h("span", { style: "display:flex;gap:6px" },
         bt("−", () => { b.count = Math.max(1, b.count - 1); shopSave(); }),
@@ -802,6 +834,7 @@ function basketNode() {
         bt("✕", () => { S.basket = S.basket.filter((x) => x.id !== b.id); shopSave(); }, "bad")));
     }
     box.append(line);
+    if (pricerow) box.append(pricerow);
   }
   return box;
 }
@@ -838,6 +871,8 @@ function einkaufFile(list) {
   return { format: "fitplat-einkauf-v1", exported_at: new Date().toISOString(), items: list.map((b) => {
     const o = { id: b.id, at: b.at, barcode: b.barcode, name: b.name, count: b.count };
     if (b.new_food) o.new_food = b.new_food;
+    if (b.price > 0) o.price = b.price;
+    const st = b.store || S.cfg.shopStore; if (st) o.store = st;
     return o;
   }) };
 }
@@ -892,6 +927,11 @@ function renderShop() {
   pruneBasket();
   const list = shopListCard(); if (list) app.append(list);
   const top = h("div", { class: "card" }, h("h2", null, "Einkauf"), h("p", { class: "muted" }, "Scanne beim Auspacken jeden Artikel. Bekannte Artikel kommen sofort in den Korb, bei neuen tippst du kurz den Namen ein. Danach sendest du den Korb an fitplat, dort landet er im Vorrat."));
+  const store = h("input", { type: "text", placeholder: "Markt, zum Beispiel Lidl (freiwillig)", "aria-label": "Markt", value: S.cfg.shopStore, list: "shopstores", maxlength: "40" });
+  store.addEventListener("change", async () => { addStore(store.value); await commit(); });
+  top.append(store, h("datalist", { id: "shopstores" }, [...new Set([...S.cfg.stores, "Lidl", "Edeka", "Aldi", "Rewe", "Netto", "Kaufland"])].map((x) => h("option", { value: x }))));
+  if (S.cfg.stores.length) top.append(h("div", { class: "chips" }, S.cfg.stores.slice(0, 4).map((x) => h("button", { class: x === S.cfg.shopStore ? "on" : "", onclick: async () => { addStore(x === S.cfg.shopStore ? "" : x); await commit(); } }, x))));
+  top.append(h("div", { class: "gap" }));
   top.append(h("button", { class: "primary", onclick: () => { scanOn = true; scanMode = "shop"; shopForm = null; shopLast = { code: "", t: 0 }; note("", true); beep(); render(); } }, "Einkauf scannen"));
   app.append(top);
   const open = shopOpen();
