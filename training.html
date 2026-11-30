@@ -72,7 +72,7 @@ const SUGAR_QUICK = [0, 0.5, 1, 2, 3];
 const WITH_ADD = ["coffee", "tea"];
 /* Schnellwahl für Kaffee: Gesamtmenge und Milchanteil sind Richtwerte, änderbar. */
 const COFFEE_PRESETS = [["Espresso", 40, 0], ["Cappuccino", 180, 100], ["Latte macchiato", 300, 200], ["Milchkaffee", 250, 125]];
-const APP_STAND = "Stand 30.11.2026 g: alle Nährwerte";
+const APP_STAND = "Stand 30.11.2026 i: Einkauf nochmal senden";
 const FATS = [["3.5", "3,5 %"], ["1.5", "1,5 %"]];
 const kindName = (k) => { const f = KINDS.find((x) => x[0] === k); return f ? f[1] : k; };
 let S = { rev: 0, plans: [], exercises: [], last: {}, imported_at: null, active: null, outbox: [], drinks: [], foods: [], myfoods: [], meals: [], mealplans: [], ticks: {}, basket: [], shopknown: {}, cfg: { drinks: true, meals: true, shop: true, lookup: true, kinds: {}, fat: "3.5" } };
@@ -206,14 +206,29 @@ function resultOf(w, noteText) {
   return { format: "fitplat-training-v1", id: w.id, title: w.title, started_at: w.started_at, ended_at: new Date().toISOString(), note: noteText || "", exercises: ex };
 }
 function fileName(r) { const d = new Date(r.started_at); const p = (n) => String(n).padStart(2, "0"); return "fitplat-training-" + d.getFullYear() + "-" + p(d.getMonth() + 1) + "-" + p(d.getDate()) + "_" + p(d.getHours()) + p(d.getMinutes()) + ".json"; }
+function downloadText(text, name) {
+  try {
+    const a = document.createElement("a");
+    a.href = URL.createObjectURL(new Blob([text], { type: "application/json" }));
+    a.download = name; document.body.appendChild(a); a.click(); a.remove();
+    return true;
+  } catch (e) { return false; }
+}
+/* Teilt eine Datei (Dropbox, Dateien …). Nur wenn wirklich eine Datei geteilt wurde, gilt es als gesendet. */
 async function shareText(text, name) {
+  let why = "";
   try {
     const file = new File([text], name, { type: "application/json" });
     if (navigator.canShare && navigator.canShare({ files: [file] })) { await navigator.share({ files: [file] }); note("Geteilt.", true); return true; }
-  } catch (e) { if (e && e.name === "AbortError") { note("Abgebrochen.", false); return false; } }
-  try { if (navigator.share) { await navigator.share({ title: "Fitplat", text }); note("Geteilt.", true); return true; } } catch (e) { if (e && e.name === "AbortError") { note("Abgebrochen.", false); return false; } }
-  try { const a = document.createElement("a"); a.href = URL.createObjectURL(new Blob([text], { type: "application/json" })); a.download = name; document.body.appendChild(a); a.click(); a.remove(); note("Datei angeboten (siehe Downloads).", true); return true; } catch (e) {}
-  try { await navigator.clipboard.writeText(text); note("Text kopiert.", true); return true; } catch (e) { note("Senden nicht möglich.", false); return false; }
+    why = navigator.share ? "Dateien teilen geht hier nicht" : "Teilen gibt es hier nicht";
+  } catch (e) {
+    if (e && e.name === "AbortError") { note("Abgebrochen.", false); return false; }
+    why = "Fehler beim Teilen der Datei (" + (e && e.name ? e.name : "unbekannt") + ")";
+  }
+  if (!navigator.share && downloadText(text, name)) { note("Datei angeboten (siehe Downloads).", true); return true; }
+  try { await navigator.clipboard.writeText(text); } catch (e) {}
+  note(why + ". Der Text wurde kopiert, aber noch nichts gilt als gesendet. Tippe es noch einmal, oder nimm „Als Datei speichern“.", false);
+  return false;
 }
 async function sendResults(list) {
   const payload = list.length === 1 ? list[0] : { format: "fitplat-training-bundle-v1", trainings: list };
@@ -432,7 +447,7 @@ function stopCam() {
   try { if (cam.stream) cam.stream.getTracks().forEach((t) => t.stop()); } catch (e) {}
   cam = null;
 }
-function leaveScan() { stopCam(); scanOn = false; }
+function leaveScan() { stopCam(); scanOn = false; if (audio) { try { audio.close(); } catch (e) {} audio = null; } }
 function scanStatus(text) { const el = document.getElementById("scanstatus"); if (el) el.textContent = text; }
 function gotCode(code) {
   if (scanMode === "shop") return shopCode(code);
@@ -762,6 +777,16 @@ function renderShop() {
   const send = h("div", { class: "card" }, h("h2", null, open.length ? open.length + (open.length === 1 ? " Artikel" : " Artikel") + " noch nicht in fitplat" : "Alles gesendet"),
     h("p", { class: "muted" }, "Mit „Senden“ legst du eine Datei ab, am besten in den Eingangsordner. fitplat liest sie am Computer ein."));
   send.append(h("button", { class: "primary", onclick: async () => { await sendBasket(open); await commit(); } }, "Einkauf senden / sichern"));
+  send.append(h("div", { class: "gap" }), h("button", { class: "small", onclick: async () => {
+    if (!open.length) { note("Es gibt nichts zu senden.", false); return render(); }
+    const d = new Date();
+    const name = "fitplat-einkauf-" + dayOf(d) + "_" + p2(d.getHours()) + p2(d.getMinutes()) + ".json";
+    if (downloadText(JSON.stringify(einkaufFile(open), null, 2), name)) { const ids = new Set(open.map((x) => x.id)); for (const x of S.basket) if (ids.has(x.id)) x.sent = true; note("Datei " + name + " angeboten. Lege sie in den Dropbox-Ordner Fitplat-Handy.", true); }
+    else note("Speichern ging nicht.", false);
+    await commit(); } }, "Als Datei speichern"));
+  send.append(h("div", { class: "gap" }), h("button", { class: "small", onclick: async () => {
+    const from = Date.now() - 7 * 86400000;
+    await sendBasket(S.basket.filter((b) => new Date(b.at).getTime() >= from)); await commit(); } }, "Letzte 7 Tage nochmal senden"));
   app.append(send, msg());
 }
 
