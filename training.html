@@ -73,10 +73,10 @@ const SUGAR_QUICK = [0, 0.5, 1, 2, 3];
 const WITH_ADD = ["coffee", "tea"];
 /* Schnellwahl für Kaffee: Gesamtmenge und Milchanteil sind Richtwerte, änderbar. */
 const COFFEE_PRESETS = [["Espresso", 40, 0], ["Cappuccino", 180, 100], ["Latte macchiato", 300, 200], ["Milchkaffee", 250, 125]];
-const APP_STAND = "Stand 30.11.2026 j: Dropbox direkt";
+const APP_STAND = "Stand 30.11.2026 k: Einkaufsliste";
 const FATS = [["3.5", "3,5 %"], ["1.5", "1,5 %"]];
 const kindName = (k) => { const f = KINDS.find((x) => x[0] === k); return f ? f[1] : k; };
-let S = { rev: 0, plans: [], exercises: [], last: {}, imported_at: null, active: null, outbox: [], drinks: [], foods: [], myfoods: [], meals: [], mealplans: [], ticks: {}, basket: [], shopknown: {}, cfg: { drinks: true, meals: true, shop: true, lookup: true, kinds: {}, fat: "3.5" } };
+let S = { rev: 0, plans: [], exercises: [], last: {}, imported_at: null, active: null, outbox: [], drinks: [], foods: [], myfoods: [], meals: [], mealplans: [], ticks: {}, shopticks: {}, basket: [], shopknown: {}, cfg: { drinks: true, meals: true, shop: true, lookup: true, kinds: {}, fat: "3.5" } };
 let openSet = null, draft = {}, message = "", good = "", restEnd = 0, restTimer = null, wake = null, picking = false, query = "";
 let tab = "train", drinkKind = null, drinkMl = 250, drinkMilk = 0, drinkSugar = 0;
 let eatMeal = null, eatFood = null, eatGrams = 100, eatFree = false, eatDraft = { name: "", kcal: "", protein: "", carbs: "", fat: "" };
@@ -130,6 +130,7 @@ function fixCfg() {
   if (!S.shopknown || typeof S.shopknown !== "object" || Array.isArray(S.shopknown)) S.shopknown = {};
   if (!Array.isArray(S.mealplans)) S.mealplans = [];
   if (!S.ticks || typeof S.ticks !== "object" || Array.isArray(S.ticks)) S.ticks = {};
+  if (!S.shopticks || typeof S.shopticks !== "object" || Array.isArray(S.shopticks)) S.shopticks = {};
   if (S.cfg.fat !== "3.5" && S.cfg.fat !== "1.5") S.cfg.fat = "3.5";
   const d = S.dbx && typeof S.dbx === "object" && !Array.isArray(S.dbx) ? S.dbx : {};
   const s = (v) => (typeof v === "string" ? v : "");
@@ -191,7 +192,10 @@ function importPlan(text) {
   if (Array.isArray(d.foods)) S.foods = d.foods.filter(goodFood).slice(0, 2000);
   /* Hat fitplat ein selbst erfasstes Lebensmittel inzwischen in der Liste, braucht das Handy keine eigene Kopie mehr. */
   S.myfoods = S.myfoods.filter((m) => !S.foods.some((f) => f.barcode && sameCode(f.barcode, m.barcode)));
-  if (Array.isArray(d.mealplans)) S.mealplans = d.mealplans.filter(goodMealPlan).slice(0, 8).map((p) => ({ id: p.id, name: p.name, days: p.days.map((day) => day.filter(goodPlanItem).slice(0, 40)) }));
+  if (Array.isArray(d.mealplans)) S.mealplans = d.mealplans.filter(goodMealPlan).slice(0, 8).map((p) => ({ id: p.id, name: p.name, days: p.days.map((day) => day.filter(goodPlanItem).slice(0, 40)), shop: Array.isArray(p.shop) ? p.shop.filter(goodShop).slice(0, 300).map(shopLine) : null }));
+  /* Haken bleiben nur, wo der Artikel in der neuen Liste noch steht. */
+  const live = new Set(); for (const p of S.mealplans) for (const x of p.shop || []) live.add(shopKey(p, x));
+  for (const k of Object.keys(S.shopticks)) if (!live.has(k)) delete S.shopticks[k];
   note("Geladen: " + d.plans.length + " Pläne, " + d.exercises.length + " Übungen, " + S.foods.length + " Lebensmittel, " + S.mealplans.length + (S.mealplans.length === 1 ? " Essensplan." : " Essenspläne."), true);
 }
 function goodPlanItem(i) {
@@ -201,6 +205,15 @@ function goodPlanItem(i) {
   return (i.kind === "food" || i.kind === "recipe") && n(i.kcal) && n(i.protein) && n(i.carbs) && n(i.fat);
 }
 function goodMealPlan(p) { return p && typeof p === "object" && typeof p.id === "number" && typeof p.name === "string" && Array.isArray(p.days) && p.days.length === 7 && p.days.every(Array.isArray); }
+function goodShop(x) {
+  return x && typeof x === "object" && typeof x.id === "number" && typeof x.name === "string" && x.name && typeof x.amount === "string" && x.amount;
+}
+function shopLine(x) {
+  const o = { id: x.id, name: x.name, amount: x.amount, why: x.why === "minimum" ? "minimum" : "recipe" };
+  if (typeof x.need === "string" && x.need) o.need = x.need;
+  if (typeof x.store === "string" && x.store) o.store = x.store;
+  return o;
+}
 function goodFood(f) {
   const n = (v) => typeof v === "number" && Number.isFinite(v) && v >= 0;
   return f && typeof f === "object" && typeof f.id === "number" && typeof f.name === "string" && f.name && n(f.kcal) && n(f.protein) && n(f.carbs) && n(f.fat);
@@ -839,9 +852,45 @@ function pruneBasket() {
   const limit = Date.now() - 30 * 86400000;
   S.basket = S.basket.filter((b) => !b.sent || new Date(b.at).getTime() >= limit);
 }
+function shopKey(plan, x) { return plan.id + ":" + x.id + ":" + x.why; }
+function shopText(plan) {
+  const groups = shopGroups(plan), out = [];
+  for (const g of groups) { out.push(g[0]); for (const x of g[1]) out.push("- " + x.amount + " " + x.name); out.push(""); }
+  return out.join("\n").trim();
+}
+function shopGroups(plan) {
+  const by = {};
+  for (const x of plan.shop) (by[x.store || ""] = by[x.store || ""] || []).push(x);
+  const names = Object.keys(by).sort((a, b) => (a === "") - (b === "") || a.localeCompare(b, "de"));
+  return names.map((n) => [n || "Egal wo", by[n]]);
+}
+function shopListCard() {
+  if (!S.mealplans.length) return null;
+  const plan = S.mealplans.find((p) => p.id === S.cfg.shopPlanId) || S.mealplans[0];
+  const card = h("div", { class: "card" }, h("h2", null, "Einkaufsliste"));
+  if (S.mealplans.length > 1) card.append(h("div", { class: "chips" }, S.mealplans.map((p) => h("button", { class: p.id === plan.id ? "on" : "", onclick: async () => { S.cfg.shopPlanId = p.id; await commit(); } }, p.name))));
+  else card.append(h("div", { class: "muted" }, "Essensplan: " + plan.name));
+  if (!Array.isArray(plan.shop)) { card.append(h("p", { class: "muted" }, "Diese Plan-Datei hat noch keine Einkaufsliste. Speichere in fitplat den Plan fürs Handy neu und lade ihn hier neu.")); return card; }
+  if (!plan.shop.length) { card.append(h("p", { class: "muted" }, "Nichts zu kaufen: Für diese Woche ist alles im Vorrat.")); return card; }
+  const done = plan.shop.filter((x) => S.shopticks[shopKey(plan, x)]).length;
+  card.append(h("div", { class: "muted" }, done + " von " + plan.shop.length + " abgehakt · Liste vom " + (S.imported_at ? new Date(S.imported_at).toLocaleString("de-DE", { day: "2-digit", month: "2-digit", hour: "2-digit", minute: "2-digit" }) : "?") + ". Gekauftes verschwindet, wenn fitplat deinen Einkauf eingelesen hat und du den Plan fürs Handy neu lädst."));
+  for (const g of shopGroups(plan)) {
+    card.append(h("h2", { style: "margin-top:14px" }, g[0]));
+    for (const x of g[1]) {
+      const key = shopKey(plan, x), on = !!S.shopticks[key];
+      card.append(h("button", { class: "pick" + (on ? " on" : ""), onclick: async () => { if (on) delete S.shopticks[key]; else S.shopticks[key] = 1; await commit(); } },
+        (on ? "✓ " : "○ ") + x.amount + "  " + x.name, x.need ? h("div", { class: "muted" }, "Brauche " + x.need + (x.why === "minimum" ? " (Mindestvorrat)" : "")) : (x.why === "minimum" ? h("div", { class: "muted" }, "Mindestvorrat") : null)));
+    }
+  }
+  card.append(h("div", { class: "gap" }), h("div", { class: "chips" },
+    h("button", { onclick: async () => { try { await navigator.clipboard.writeText(shopText(plan)); note("Liste kopiert. Du kannst sie in eine Notiz einfügen.", true); } catch (e) { note("Kopieren ging nicht.", false); } render(); } }, "Liste kopieren"),
+    h("button", { onclick: async () => { for (const x of plan.shop) delete S.shopticks[shopKey(plan, x)]; await commit(); } }, "Haken löschen")));
+  return card;
+}
 function renderShop() {
   if (scanOn && scanMode === "shop") { app.append(renderShopScan()); setTimeout(openCamera, 0); return; }
   pruneBasket();
+  const list = shopListCard(); if (list) app.append(list);
   const top = h("div", { class: "card" }, h("h2", null, "Einkauf"), h("p", { class: "muted" }, "Scanne beim Auspacken jeden Artikel. Bekannte Artikel kommen sofort in den Korb, bei neuen tippst du kurz den Namen ein. Danach sendest du den Korb an fitplat, dort landet er im Vorrat."));
   top.append(h("button", { class: "primary", onclick: () => { scanOn = true; scanMode = "shop"; shopForm = null; shopLast = { code: "", t: 0 }; note("", true); beep(); render(); } }, "Einkauf scannen"));
   app.append(top);
