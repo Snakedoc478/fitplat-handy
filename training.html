@@ -29,6 +29,7 @@ button.primary{background:var(--acc);color:var(--ink);font-weight:700}
 button.ok{background:var(--ok);color:#fff;font-weight:700}
 button.bad{background:transparent;color:var(--bad);border:1px solid var(--bad)}
 button.small{width:auto;min-height:44px;padding:8px 14px}
+a.linkbtn{display:block;box-sizing:border-box;text-align:center;text-decoration:none;min-height:48px;line-height:48px;border-radius:12px;background:var(--acc);color:var(--ink);font-weight:700;margin:8px 0}
 input,textarea{font:inherit;font-size:16px;width:100%;border:1px solid var(--line);border-radius:12px;padding:14px;background:var(--bg);color:var(--text)}
 .row{display:flex;gap:10px;align-items:center}
 .row>*{flex:1}
@@ -72,7 +73,7 @@ const SUGAR_QUICK = [0, 0.5, 1, 2, 3];
 const WITH_ADD = ["coffee", "tea"];
 /* Schnellwahl für Kaffee: Gesamtmenge und Milchanteil sind Richtwerte, änderbar. */
 const COFFEE_PRESETS = [["Espresso", 40, 0], ["Cappuccino", 180, 100], ["Latte macchiato", 300, 200], ["Milchkaffee", 250, 125]];
-const APP_STAND = "Stand 30.11.2026 i: Einkauf nochmal senden";
+const APP_STAND = "Stand 30.11.2026 j: Dropbox direkt";
 const FATS = [["3.5", "3,5 %"], ["1.5", "1,5 %"]];
 const kindName = (k) => { const f = KINDS.find((x) => x[0] === k); return f ? f[1] : k; };
 let S = { rev: 0, plans: [], exercises: [], last: {}, imported_at: null, active: null, outbox: [], drinks: [], foods: [], myfoods: [], meals: [], mealplans: [], ticks: {}, basket: [], shopknown: {}, cfg: { drinks: true, meals: true, shop: true, lookup: true, kinds: {}, fat: "3.5" } };
@@ -130,6 +131,9 @@ function fixCfg() {
   if (!Array.isArray(S.mealplans)) S.mealplans = [];
   if (!S.ticks || typeof S.ticks !== "object" || Array.isArray(S.ticks)) S.ticks = {};
   if (S.cfg.fat !== "3.5" && S.cfg.fat !== "1.5") S.cfg.fat = "3.5";
+  const d = S.dbx && typeof S.dbx === "object" && !Array.isArray(S.dbx) ? S.dbx : {};
+  const s = (v) => (typeof v === "string" ? v : "");
+  S.dbx = { key: s(d.key), refresh: s(d.refresh), access: s(d.access), exp: Number.isFinite(d.exp) ? d.exp : 0, verifier: s(d.verifier), link: s(d.link) };
 }
 
 /* ---------- Hilfen ---------- */
@@ -214,20 +218,90 @@ function downloadText(text, name) {
     return true;
   } catch (e) { return false; }
 }
+/* ---------- Dropbox direkt (ohne Auswahlfenster) ---------- */
+const DBX_AUTH = "https://www.dropbox.com/oauth2/authorize";
+const DBX_TOKEN = "https://api.dropboxapi.com/oauth2/token";
+const DBX_UP = "https://content.dropboxapi.com/2/files/upload";
+function b64url(buf) { let s = ""; for (const x of new Uint8Array(buf)) s += String.fromCharCode(x); return btoa(s).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, ""); }
+function dbxOn() { return !!(S.dbx && S.dbx.key && S.dbx.refresh); }
+function dbxReason(j, status) {
+  const e = j && typeof j === "object" ? j.error : "";
+  if (e === "invalid_grant") return "Der Code oder die Verbindung gilt nicht mehr. Bitte neu verbinden.";
+  if (e === "invalid_client") return "Dropbox kennt diesen App-Schlüssel nicht. Bitte prüfen.";
+  if (status === 401) return "Die Anmeldung bei Dropbox ist abgelaufen. Bitte neu verbinden.";
+  if (status === 403) return "Der Dropbox-App fehlt das Recht zum Schreiben (files.content.write). Recht anhaken, speichern und neu verbinden.";
+  if (status === 429) return "Dropbox ist gerade überlastet. Bitte gleich nochmal.";
+  if (status === 507) return "Dein Dropbox-Speicher ist voll.";
+  return "Dropbox meldet Fehler " + status + (e && typeof e === "string" ? " (" + e + ")" : "") + ".";
+}
+async function dbxPost(body) {
+  let r;
+  try { r = await fetch(DBX_TOKEN, { method: "POST", headers: { "Content-Type": "application/x-www-form-urlencoded" }, body: new URLSearchParams(body).toString() }); }
+  catch (e) { throw new Error("Keine Verbindung zu Dropbox. Ist das Netz da?"); }
+  let j = null; try { j = await r.json(); } catch (e) {}
+  if (!r.ok || !j || !j.access_token) throw new Error(dbxReason(j, r.status));
+  return j;
+}
+async function dbxStart(key) {
+  key = String(key || "").trim();
+  if (!/^[A-Za-z0-9]{8,40}$/.test(key)) throw new Error("Der App-Schlüssel sieht nicht richtig aus. Er besteht nur aus Buchstaben und Zahlen.");
+  if (!(crypto && crypto.subtle)) throw new Error("Dieses Gerät kann die Anmeldung nicht vorbereiten.");
+  const v = b64url(crypto.getRandomValues(new Uint8Array(48)));
+  const ch = b64url(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(v)));
+  S.dbx = { key: key, refresh: "", access: "", exp: 0, verifier: v,
+    link: DBX_AUTH + "?client_id=" + encodeURIComponent(key) + "&response_type=code&token_access_type=offline&code_challenge_method=S256&code_challenge=" + ch };
+}
+async function dbxConnect(code) {
+  const d = S.dbx;
+  code = String(code || "").trim();
+  if (!d || !d.verifier) throw new Error("Bitte zuerst „Verbindung starten“ tippen.");
+  if (!code) throw new Error("Bitte den Code von Dropbox einfügen.");
+  const j = await dbxPost({ code: code, grant_type: "authorization_code", code_verifier: d.verifier, client_id: d.key });
+  if (!j.refresh_token) throw new Error("Dropbox hat keine dauerhafte Verbindung geliefert. Bitte neu verbinden.");
+  S.dbx = { key: d.key, refresh: j.refresh_token, access: j.access_token, exp: Date.now() + (Number(j.expires_in) || 14400) * 1000 - 60000, verifier: "", link: "" };
+}
+async function dbxAccess() {
+  const d = S.dbx;
+  if (d.access && d.exp > Date.now()) return d.access;
+  const j = await dbxPost({ grant_type: "refresh_token", refresh_token: d.refresh, client_id: d.key });
+  d.access = j.access_token; d.exp = Date.now() + (Number(j.expires_in) || 14400) * 1000 - 60000;
+  await save();
+  return d.access;
+}
+async function dbxUpload(text, name) {
+  for (let round = 0; round < 2; round++) {
+    const tok = await dbxAccess();
+    let r;
+    try {
+      r = await fetch(DBX_UP, { method: "POST", body: new Blob([text]), headers: { Authorization: "Bearer " + tok, "Content-Type": "application/octet-stream",
+        "Dropbox-API-Arg": JSON.stringify({ path: "/" + name, mode: "overwrite", autorename: false, mute: true }) } });
+    } catch (e) { throw new Error("Keine Verbindung zu Dropbox. Ist das Netz da?"); }
+    if (r.ok) return true;
+    if (r.status === 401 && round === 0) { S.dbx.access = ""; S.dbx.exp = 0; continue; }
+    let j = null; try { j = await r.json(); } catch (e) {}
+    throw new Error(dbxReason(j, r.status));
+  }
+  return false;
+}
 /* Teilt eine Datei (Dropbox, Dateien …). Nur wenn wirklich eine Datei geteilt wurde, gilt es als gesendet. */
 async function shareText(text, name) {
   let why = "";
+  let dbxFail = "";
+  if (dbxOn()) {
+    try { if (await dbxUpload(text, name)) { note("In Dropbox abgelegt.", true); return true; } }
+    catch (e) { dbxFail = "Direkt zu Dropbox ging nicht: " + (e && e.message ? e.message : "unbekannter Fehler") + " "; }
+  }
   try {
     const file = new File([text], name, { type: "application/json" });
-    if (navigator.canShare && navigator.canShare({ files: [file] })) { await navigator.share({ files: [file] }); note("Geteilt.", true); return true; }
+    if (navigator.canShare && navigator.canShare({ files: [file] })) { await navigator.share({ files: [file] }); note(dbxFail ? "Geteilt. (" + dbxFail.trim() + ")" : "Geteilt.", true); return true; }
     why = navigator.share ? "Dateien teilen geht hier nicht" : "Teilen gibt es hier nicht";
   } catch (e) {
-    if (e && e.name === "AbortError") { note("Abgebrochen.", false); return false; }
+    if (e && e.name === "AbortError") { note(dbxFail + "Abgebrochen.", false); return false; }
     why = "Fehler beim Teilen der Datei (" + (e && e.name ? e.name : "unbekannt") + ")";
   }
   if (!navigator.share && downloadText(text, name)) { note("Datei angeboten (siehe Downloads).", true); return true; }
   try { await navigator.clipboard.writeText(text); } catch (e) {}
-  note(why + ". Der Text wurde kopiert, aber noch nichts gilt als gesendet. Tippe es noch einmal, oder nimm „Als Datei speichern“.", false);
+  note(dbxFail + why + ". Der Text wurde kopiert, aber noch nichts gilt als gesendet. Tippe es noch einmal, oder nimm „Als Datei speichern“.", false);
   return false;
 }
 async function sendResults(list) {
@@ -1036,6 +1110,42 @@ function renderEat() {
   app.append(send);
   app.append(msg());
 }
+let dbxKeyIn = "", dbxCodeIn = "", dbxWorking = false;
+function dbxCard() {
+  const d = S.dbx;
+  const card = h("div", { class: "card" }, h("h2", null, "Dropbox direkt"));
+  const run = (fn) => async () => {
+    if (dbxWorking) return;
+    dbxWorking = true; note("Einen Moment …", true); render();
+    try { await fn(); } catch (e) { note(e && e.message ? e.message : "Das hat nicht geklappt.", false); }
+    dbxWorking = false; await commit();
+  };
+  if (dbxOn()) {
+    card.append(h("p", { class: "muted" }, "Verbunden. „Senden“ legt die Datei jetzt mit einem Tipp in Dropbox ab, ohne Auswahlfenster. Klappt das einmal nicht, kommt das Auswahlfenster wie bisher."));
+    card.append(h("button", { class: "primary", disabled: dbxWorking, onclick: run(async () => {
+      const n = "fitplat-test-" + Date.now() + ".json";
+      await dbxUpload(JSON.stringify({ format: "fitplat-test-v1", at: new Date().toISOString() }), n);
+      note("Testdatei " + n + " liegt in Dropbox. Du kannst sie löschen.", true); }) }, "Testdatei senden"));
+    card.append(h("div", { class: "gap" }), h("button", { class: "small", disabled: dbxWorking, onclick: run(async () => {
+      S.dbx = { key: "", refresh: "", access: "", exp: 0, verifier: "", link: "" }; dbxKeyIn = ""; dbxCodeIn = "";
+      note("Verbindung getrennt. Senden läuft wieder über das Auswahlfenster.", true); }) }, "Verbindung trennen"));
+  } else if (d.key && d.verifier && d.link) {
+    card.append(h("p", { class: "muted" }, "Schritt 1: Tippe auf den Link, melde dich bei Dropbox an und erlaube den Zugriff. Dropbox zeigt dir dann einen Code."));
+    card.append(h("a", { href: d.link, target: "_blank", rel: "noopener", class: "linkbtn" }, "1. Dropbox öffnen und erlauben"));
+    card.append(h("p", { class: "muted" }, "Schritt 2: Kopiere den Code, komm hierher zurück und füge ihn ein."));
+    card.append(h("input", { type: "text", value: dbxCodeIn, placeholder: "Code von Dropbox", autocomplete: "off", autocapitalize: "off", "aria-label": "Code von Dropbox", oninput: (e) => { dbxCodeIn = e.target.value; } }));
+    card.append(h("div", { class: "gap" }), h("button", { class: "primary", disabled: dbxWorking, onclick: run(async () => {
+      await dbxConnect(dbxCodeIn); dbxCodeIn = ""; note("Verbunden. Tippe auf „Testdatei senden“.", true); }) }, "2. Verbinden"));
+    card.append(h("div", { class: "gap" }), h("button", { class: "small", disabled: dbxWorking, onclick: run(async () => {
+      S.dbx = { key: "", refresh: "", access: "", exp: 0, verifier: "", link: "" }; dbxCodeIn = ""; note("", true); }) }, "Abbrechen"));
+  } else {
+    card.append(h("p", { class: "muted" }, "Damit „Senden“ die Datei sofort in Dropbox ablegt, ohne Auswahlfenster. Einmal einrichten: Trage den App-Schlüssel deiner Dropbox-App ein."));
+    card.append(h("input", { type: "text", value: dbxKeyIn || d.key, placeholder: "App-Schlüssel (App key)", autocomplete: "off", autocapitalize: "off", "aria-label": "App-Schlüssel", oninput: (e) => { dbxKeyIn = e.target.value; } }));
+    card.append(h("div", { class: "gap" }), h("button", { class: "primary", disabled: dbxWorking, onclick: run(async () => { await dbxStart(dbxKeyIn || d.key); note("", true); }) }, "Verbindung starten"));
+  }
+  card.append(msg());
+  return card;
+}
 function renderSettings() {
   const opt = (label, checked, disabled, onchange) => h("label", { class: "opt" }, h("input", { type: "checkbox", checked: checked, disabled: disabled, onchange: onchange }), label);
   const card = h("div", { class: "card" }, h("h2", null, "Trinken"));
@@ -1054,6 +1164,7 @@ function renderSettings() {
   shop.append(opt("Werte per Strichcode bei Open Food Facts suchen", S.cfg.lookup, false, async (e) => { S.cfg.lookup = e.target.checked; await commit(); }));
   shop.append(h("div", { class: "muted" }, "Nur wenn ein Strichcode neu ist, wird seine Nummer an openfoodfacts.org geschickt und der Name samt Nährwerten zurückgeholt. Sonst bleibt die App ohne Netz. Ausgeschaltet musst du Namen und Werte selbst eintippen."));
   app.append(shop);
+  app.append(dbxCard());
   app.append(h("div", { class: "card" }, h("h2", null, "Bald"), h("p", { class: "muted" }, "Die Einkaufsliste aus deinem Essensplan und Timer für Essen und Trinken kommen in den nächsten Schritten.")));
   app.append(h("p", { class: "muted" }, "App: " + APP_STAND));
 }
