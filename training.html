@@ -75,7 +75,7 @@ const SUGAR_QUICK = [0, 0.5, 1, 2, 3];
 const WITH_ADD = ["coffee", "tea"];
 /* Schnellwahl für Kaffee: Gesamtmenge und Milchanteil sind Richtwerte, änderbar. */
 const COFFEE_PRESETS = [["Espresso", 40, 0], ["Cappuccino", 180, 100], ["Latte macchiato", 300, 200], ["Milchkaffee", 250, 125]];
-const APP_STAND = "Stand 30.11.2026 l: Preise beim Einkauf";
+const APP_STAND = "Stand 01.12.2026 m: Bon-Fotos";
 const FATS = [["3.5", "3,5 %"], ["1.5", "1,5 %"]];
 const kindName = (k) => { const f = KINDS.find((x) => x[0] === k); return f ? f[1] : k; };
 let S = { rev: 0, plans: [], exercises: [], last: {}, imported_at: null, active: null, outbox: [], drinks: [], foods: [], myfoods: [], meals: [], mealplans: [], ticks: {}, shopticks: {}, shopprice: {}, basket: [], shopknown: {}, cfg: { drinks: true, meals: true, shop: true, lookup: true, kinds: {}, fat: "3.5" } };
@@ -99,6 +99,19 @@ async function idbGet() {
 }
 async function idbPut(d) {
   try { const db = await idb(); return await new Promise((res) => { const t = db.transaction("kv", "readwrite"); t.objectStore("kv").put(d, KEY); t.oncomplete = () => res(true); t.onerror = () => res(false); t.onabort = () => res(false); }); }
+  catch (e) { return false; }
+}
+const BONK = (id) => KEY + ":bon:" + id;
+async function bonPut(id, buf) {
+  try { const db = await idb(); return await new Promise((res) => { const t = db.transaction("kv", "readwrite"); t.objectStore("kv").put(buf, BONK(id)); t.oncomplete = () => res(true); t.onerror = () => res(false); t.onabort = () => res(false); }); }
+  catch (e) { return false; }
+}
+async function bonGet(id) {
+  try { const db = await idb(); return await new Promise((res) => { const q = db.transaction("kv").objectStore("kv").get(BONK(id)); q.onsuccess = () => res(q.result || null); q.onerror = () => res(null); }); }
+  catch (e) { return null; }
+}
+async function bonDel(id) {
+  try { const db = await idb(); return await new Promise((res) => { const t = db.transaction("kv", "readwrite"); t.objectStore("kv").delete(BONK(id)); t.oncomplete = () => res(true); t.onerror = () => res(false); t.onabort = () => res(false); }); }
   catch (e) { return false; }
 }
 function lsGet() { try { const r = localStorage.getItem(KEY); return r ? JSON.parse(r) : null; } catch (e) { return null; } }
@@ -130,6 +143,9 @@ function fixCfg() {
   if (!Array.isArray(S.basket)) S.basket = [];
   S.basket = S.basket.filter((b) => b && typeof b === "object" && typeof b.id === "string" && typeof b.name === "string" && Number.isInteger(b.count) && b.count > 0);
   for (const b of S.basket) if (!(typeof b.price === "number" && b.price > 0 && b.price <= 10000)) delete b.price;
+  if (!Array.isArray(S.bons)) S.bons = [];
+  S.bons = S.bons.filter((b) => b && typeof b === "object" && typeof b.id === "string" && typeof b.at === "string");
+  for (const b of S.bons) b.sent = b.sent === true;
   if (!S.shopknown || typeof S.shopknown !== "object" || Array.isArray(S.shopknown)) S.shopknown = {};
   if (!Array.isArray(S.mealplans)) S.mealplans = [];
   if (!S.ticks || typeof S.ticks !== "object" || Array.isArray(S.ticks)) S.ticks = {};
@@ -231,10 +247,10 @@ function resultOf(w, noteText) {
   return { format: "fitplat-training-v1", id: w.id, title: w.title, started_at: w.started_at, ended_at: new Date().toISOString(), note: noteText || "", exercises: ex };
 }
 function fileName(r) { const d = new Date(r.started_at); const p = (n) => String(n).padStart(2, "0"); return "fitplat-training-" + d.getFullYear() + "-" + p(d.getMonth() + 1) + "-" + p(d.getDate()) + "_" + p(d.getHours()) + p(d.getMinutes()) + ".json"; }
-function downloadText(text, name) {
+function downloadText(text, name, type) {
   try {
     const a = document.createElement("a");
-    a.href = URL.createObjectURL(new Blob([text], { type: "application/json" }));
+    a.href = URL.createObjectURL(new Blob([text], { type: type || "application/json" }));
     a.download = name; document.body.appendChild(a); a.click(); a.remove();
     return true;
   } catch (e) { return false; }
@@ -305,7 +321,8 @@ async function dbxUpload(text, name) {
   return false;
 }
 /* Teilt eine Datei (Dropbox, Dateien …). Nur wenn wirklich eine Datei geteilt wurde, gilt es als gesendet. */
-async function shareText(text, name) {
+const shareText = (text, name) => shareFile(text, name, "application/json");
+async function shareFile(text, name, type) {
   let why = "";
   let dbxFail = "";
   if (dbxOn()) {
@@ -313,14 +330,15 @@ async function shareText(text, name) {
     catch (e) { dbxFail = "Direkt zu Dropbox ging nicht: " + (e && e.message ? e.message : "unbekannter Fehler") + " "; }
   }
   try {
-    const file = new File([text], name, { type: "application/json" });
+    const file = new File([text], name, { type: type });
     if (navigator.canShare && navigator.canShare({ files: [file] })) { await navigator.share({ files: [file] }); note(dbxFail ? "Geteilt. (" + dbxFail.trim() + ")" : "Geteilt.", true); return true; }
     why = navigator.share ? "Dateien teilen geht hier nicht" : "Teilen gibt es hier nicht";
   } catch (e) {
     if (e && e.name === "AbortError") { note(dbxFail + "Abgebrochen.", false); return false; }
     why = "Fehler beim Teilen der Datei (" + (e && e.name ? e.name : "unbekannt") + ")";
   }
-  if (!navigator.share && downloadText(text, name)) { note("Datei angeboten (siehe Downloads).", true); return true; }
+  if (!navigator.share && downloadText(text, name, type)) { note("Datei angeboten (siehe Downloads).", true); return true; }
+  if (typeof text !== "string") { note(dbxFail + why + ". Noch nichts gilt als gesendet. Tippe es noch einmal.", false); return false; }
   try { await navigator.clipboard.writeText(text); } catch (e) {}
   note(dbxFail + why + ". Der Text wurde kopiert, aber noch nichts gilt als gesendet. Tippe es noch einmal, oder nimm „Als Datei speichern“.", false);
   return false;
@@ -877,11 +895,86 @@ function einkaufFile(list) {
   }) };
 }
 async function sendBasket(list) {
-  if (!list.length) return note("Es gibt nichts zu senden.", false);
+  if (!list.length) { note("Es gibt nichts zu senden.", false); return false; }
   const d = new Date();
   const name = "fitplat-einkauf-" + dayOf(d) + "_" + p2(d.getHours()) + p2(d.getMinutes()) + ".json";
   const ok = await shareText(JSON.stringify(einkaufFile(list), null, 2), name);
   if (ok) { const ids = new Set(list.map((x) => x.id)); for (const x of S.basket) if (ids.has(x.id)) x.sent = true; }
+  return ok;
+}
+/* ---------- Kassenbon: Foto verkleinern, speichern, als JPG senden ---------- */
+const BON_SIDE = 2000, BON_MAX_OPEN = 8;
+const bonsOpen = () => S.bons.filter((b) => !b.sent);
+function pickBon() {
+  return new Promise((res) => {
+    const inp = document.createElement("input");
+    inp.type = "file"; inp.accept = "image/*"; inp.setAttribute("capture", "environment"); inp.style.display = "none";
+    inp.addEventListener("change", () => { const f = inp.files && inp.files[0]; inp.remove(); res(f || null); });
+    inp.addEventListener("cancel", () => { inp.remove(); res(null); });
+    document.body.appendChild(inp); inp.click();
+  });
+}
+async function shrinkBon(file) {
+  const url = URL.createObjectURL(file);
+  try {
+    const img = await new Promise((res, rej) => { const i = new Image(); i.onload = () => res(i); i.onerror = () => rej(new Error("Das Foto konnte nicht gelesen werden.")); i.src = url; });
+    const w = img.naturalWidth, hh = img.naturalHeight;
+    if (!w || !hh) throw new Error("Das Foto ist leer.");
+    const k = Math.min(1, BON_SIDE / Math.max(w, hh));
+    const cv = document.createElement("canvas"); cv.width = Math.max(1, Math.round(w * k)); cv.height = Math.max(1, Math.round(hh * k));
+    cv.getContext("2d").drawImage(img, 0, 0, cv.width, cv.height);
+    const blob = await new Promise((res) => cv.toBlob(res, "image/jpeg", 0.72));
+    if (!blob) throw new Error("Das Foto konnte nicht verkleinert werden.");
+    return blob;
+  } finally { URL.revokeObjectURL(url); }
+}
+async function addBon() {
+  const file = await pickBon();
+  if (!file) return;
+  if (bonsOpen().length >= BON_MAX_OPEN) { note("Es warten schon " + BON_MAX_OPEN + " Bon-Fotos. Sende sie zuerst.", false); return render(); }
+  try {
+    const blob = await shrinkBon(file), buf = await blob.arrayBuffer(), id = uid();
+    if (!(await bonPut(id, buf))) throw new Error("Das Foto konnte nicht gespeichert werden.");
+    S.bons.push({ id: id, at: new Date().toISOString(), sent: false, size: blob.size });
+    note("Bon-Foto gespeichert.", true); await commit();
+  } catch (e) { note(e && e.message ? e.message : "Das Foto ging nicht.", false); render(); }
+}
+async function sendBons() {
+  const list = bonsOpen();
+  if (!list.length) return true;
+  let n = 0;
+  for (const b of list) {
+    const buf = await bonGet(b.id);
+    if (!buf) { S.bons = S.bons.filter((x) => x.id !== b.id); continue; }
+    const d = new Date(b.at);
+    const name = "fitplat-bon-" + dayOf(d) + "_" + p2(d.getHours()) + p2(d.getMinutes()) + p2(d.getSeconds()) + ".jpg";
+    if (!(await shareFile(new Blob([buf], { type: "image/jpeg" }), name, "image/jpeg"))) return false;
+    b.sent = true; n++;
+  }
+  if (n) note(n + (n === 1 ? " Bon-Foto" : " Bon-Fotos") + " gesendet.", true);
+  return true;
+}
+function pruneBons() {
+  const limit = Date.now() - 7 * 86400000;
+  const old = S.bons.filter((b) => b.sent && new Date(b.at).getTime() < limit);
+  if (!old.length) return;
+  S.bons = S.bons.filter((b) => !old.includes(b));
+  for (const b of old) bonDel(b.id);
+}
+function bonCard() {
+  const open = bonsOpen();
+  const c = h("div", { class: "card" }, h("h2", null, "Kassenbon"),
+    h("p", { class: "muted" }, "Fotografiere den Bon, am besten glatt auf dem Tisch. Bei langen Bons mehrere Fotos von oben nach unten. fitplat legt die Fotos am Computer ab und kann später Preise daraus vorschlagen."));
+  c.append(h("button", { onclick: addBon }, "Bon fotografieren"));
+  for (const b of open) {
+    const img = h("img", { alt: "Bon-Foto", style: "width:72px;height:72px;object-fit:cover;border-radius:8px;background:#222" });
+    bonGet(b.id).then((buf) => { if (buf) img.src = URL.createObjectURL(new Blob([buf], { type: "image/jpeg" })); });
+    const t = new Date(b.at);
+    c.append(h("div", { class: "line", style: "align-items:center" }, img, h("span", { class: "muted" }, p2(t.getHours()) + ":" + p2(t.getMinutes()) + (b.size ? " · " + Math.round(b.size / 1024) + " KB" : "")),
+      h("button", { class: "small bad", "aria-label": "Bon-Foto löschen", onclick: async () => { S.bons = S.bons.filter((x) => x.id !== b.id); await bonDel(b.id); await commit(); } }, "✕")));
+  }
+  if (open.length) c.append(h("div", { class: "gap" }), h("button", { class: "primary", onclick: async () => { await sendBons(); await commit(); } }, open.length === 1 ? "Bon-Foto senden" : open.length + " Bon-Fotos senden"));
+  return c;
 }
 function pruneBasket() {
   const limit = Date.now() - 30 * 86400000;
@@ -924,7 +1017,7 @@ function shopListCard() {
 }
 function renderShop() {
   if (scanOn && scanMode === "shop") { app.append(renderShopScan()); setTimeout(openCamera, 0); return; }
-  pruneBasket();
+  pruneBasket(); pruneBons();
   const list = shopListCard(); if (list) app.append(list);
   const top = h("div", { class: "card" }, h("h2", null, "Einkauf"), h("p", { class: "muted" }, "Scanne beim Auspacken jeden Artikel. Bekannte Artikel kommen sofort in den Korb, bei neuen tippst du kurz den Namen ein. Danach sendest du den Korb an fitplat, dort landet er im Vorrat."));
   const store = h("input", { type: "text", placeholder: "Markt, zum Beispiel Lidl (freiwillig)", "aria-label": "Markt", value: S.cfg.shopStore, list: "shopstores", maxlength: "40" });
@@ -936,10 +1029,14 @@ function renderShop() {
   app.append(top);
   const open = shopOpen();
   const bk = h("div", { class: "card" }, h("h2", null, "Im Korb (" + open.reduce((a, b) => a + b.count, 0) + ")"), basketNode());
-  app.append(bk);
-  const send = h("div", { class: "card" }, h("h2", null, open.length ? open.length + (open.length === 1 ? " Artikel" : " Artikel") + " noch nicht in fitplat" : "Alles gesendet"),
+  app.append(bk, bonCard());
+  const send = h("div", { class: "card" }, h("h2", null, open.length ? open.length + (open.length === 1 ? " Artikel" : " Artikel") + " noch nicht in fitplat" : bonsOpen().length ? "Nur Bon-Fotos offen" : "Alles gesendet"),
     h("p", { class: "muted" }, "Mit „Senden“ legst du eine Datei ab, am besten in den Eingangsordner. fitplat liest sie am Computer ein."));
-  send.append(h("button", { class: "primary", onclick: async () => { await sendBasket(open); await commit(); } }, "Einkauf senden / sichern"));
+  send.append(h("button", { class: "primary", onclick: async () => {
+    const bons = bonsOpen().length > 0;
+    if (!open.length && !bons) note("Es gibt nichts zu senden.", false);
+    else { const ok = open.length ? await sendBasket(open) : true; if (ok && bons) await sendBons(); }
+    await commit(); } }, "Einkauf senden / sichern"));
   send.append(h("div", { class: "gap" }), h("button", { class: "small", onclick: async () => {
     if (!open.length) { note("Es gibt nichts zu senden.", false); return render(); }
     const d = new Date();
