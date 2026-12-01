@@ -75,7 +75,7 @@ const SUGAR_QUICK = [0, 0.5, 1, 2, 3];
 const WITH_ADD = ["coffee", "tea"];
 /* Schnellwahl für Kaffee: Gesamtmenge und Milchanteil sind Richtwerte, änderbar. */
 const COFFEE_PRESETS = [["Espresso", 40, 0], ["Cappuccino", 180, 100], ["Latte macchiato", 300, 200], ["Milchkaffee", 250, 125]];
-const APP_STAND = "Stand 01.12.2026 m: Bon-Fotos";
+const APP_STAND = "Stand 01.12.2026 n: Korb aufräumen";
 const FATS = [["3.5", "3,5 %"], ["1.5", "1,5 %"]];
 const kindName = (k) => { const f = KINDS.find((x) => x[0] === k); return f ? f[1] : k; };
 let S = { rev: 0, plans: [], exercises: [], last: {}, imported_at: null, active: null, outbox: [], drinks: [], foods: [], myfoods: [], meals: [], mealplans: [], ticks: {}, shopticks: {}, shopprice: {}, basket: [], shopknown: {}, cfg: { drinks: true, meals: true, shop: true, lookup: true, kinds: {}, fat: "3.5" } };
@@ -832,10 +832,22 @@ function addStore(name) {
   S.cfg.shopStore = s;
   if (s) S.cfg.stores = [s, ...S.cfg.stores.filter((x) => x.toLowerCase() !== s.toLowerCase())].slice(0, 8);
 }
+let showSent = false;
+function sentFooter(count) {
+  const bar = h("div", { class: "pricerow" }, h("span", { class: "muted" }, count + (count === 1 ? " gesendeter Artikel" : " gesendete Artikel") + (showSent ? "" : " ausgeblendet")));
+  bar.append(h("button", { class: "small", onclick: () => { showSent = !showSent; shopRedraw(); } }, showSent ? "Ausblenden" : "Anzeigen"));
+  bar.append(h("button", { class: "small bad", onclick: async () => {
+    if (!confirm("Die gesendeten Artikel hier entfernen? In fitplat bleiben sie gespeichert.")) return;
+    S.basket = S.basket.filter((b) => !b.sent); showSent = false; note("Gesendete Artikel entfernt.", true); await shopSave(); } }, "Entfernen"));
+  return bar;
+}
 function basketNode() {
   const box = h("div", null);
-  const rows = S.basket.slice().reverse();
-  if (!rows.length) { box.append(h("div", { class: "muted" }, "Noch nichts im Korb.")); return box; }
+  const sentCount = S.basket.filter((b) => b.sent).length;
+  const rows = S.basket.filter((b) => showSent || !b.sent).reverse();
+  if (!rows.length) box.append(h("div", { class: "muted" }, "Noch nichts im Korb."));
+  if (sentCount) box.append(sentFooter(sentCount));
+  if (!rows.length) return box;
   const open = rows.filter((b) => !b.sent), priced = open.filter((b) => b.price);
   if (priced.length) box.append(h("div", { class: "muted" }, "Summe " + euro(priced.reduce((a, b) => a + b.price * b.count, 0)) + (priced.length < open.length ? " (" + (open.length - priced.length) + " ohne Preis)" : "") + (S.cfg.shopStore ? " · " + S.cfg.shopStore : "")));
   for (const b of rows) {
